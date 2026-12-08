@@ -337,26 +337,29 @@ fn ui_flows() {
 
     // The GO edit buffer is independent of the PC tone and ignores stale verification.
     use crate::app::test_device_event;
-    use katana_midi::{go::{AmpControl, CurrentPatch, Mode}, Event};
+    use katana_midi::{go::{AmpControl, Control, CurrentPatch, Effect, EffectField, Mode}, Event};
     let go_patch = |gain, volume, amp_type| {
         let mut amp = [0; 14];
         amp[AmpControl::Gain as usize] = gain;
         amp[AmpControl::Volume as usize] = volume;
         amp[AmpControl::Type as usize] = amp_type;
-        CurrentPatch { name: "NATURAL DRIVE".into(), amp }
+        let mut patch = CurrentPatch::default();
+        patch.name = "NATURAL DRIVE".into();
+        patch.amp = amp;
+        patch
     };
     ui.invoke_mode_picked(true);
     test_device_event(Event::GoConnected);
     assert!(ui.get_go_loading() && !ui.get_go_ready());
     test_device_event(Event::GoPatch { revision: 1, patch: go_patch(30, 42, 1), mode: Some(Mode::Guitar) });
     assert_eq!(ui.get_go_name(), "NATURAL DRIVE");
-    assert_eq!(ui.get_go_amp_type(), "Clean");
+    assert_eq!(ui.get_go_pedals().row_data(0).unwrap().type_name, "Clean");
     let gain = || ui.get_go_knobs().row_data(0).unwrap().value;
     assert_eq!(gain(), 30);
     ui.invoke_go_knob_changed(0, 31);
     ui.invoke_go_knob_changed(0, 35);
-    let verified = |revision, request, patch| Event::GoAmpEdited {
-        revision, request, control: AmpControl::Gain, requested: 35, patch
+    let verified = |revision, request, patch| Event::GoEdited {
+        revision, request, control: Control::Amp(AmpControl::Gain), requested: 35, patch
     };
     test_device_event(verified(1, 1, go_patch(31, 42, 1)));
     assert_eq!(gain(), 35);
@@ -370,10 +373,27 @@ fn ui_flows() {
     test_device_event(verified(1, 2, go_patch(34, 42, 1)));
     assert_eq!(gain(), 20);
     assert_eq!(ui.get_go_knobs().row_data(1).unwrap().value, 55);
-    assert_eq!(ui.get_go_amp_type(), "Brown");
+    assert_eq!(ui.get_go_pedals().row_data(0).unwrap().type_name, "Brown");
     ui.invoke_go_type_changed(2);
-    assert_eq!(ui.get_go_amp_type(), "Crunch");
-    test_device_event(Event::GoPatch { revision: 3, patch: go_patch(21, 56, 5), mode: Some(Mode::Bass) });
+    assert_eq!(ui.get_go_pedals().row_data(0).unwrap().type_name, "Crunch");
+
+    let mut patch = go_patch(20, 55, 4);
+    assert!(patch.apply(Mode::Guitar, Control::Fx(Effect::Delay2, EffectField::On), 1));
+    assert!(patch.apply(Mode::Guitar, Control::Fx(Effect::Delay2, EffectField::Type), 4));
+    assert!(patch.apply(Mode::Guitar, Control::Fx(Effect::Delay2, EffectField::Knob(0)), 375));
+    test_device_event(Event::GoPatch { revision: 3, patch, mode: Some(Mode::Guitar) });
+    assert!(!ui.get_go_pedals().row_data(2).unwrap().on, "Delay 1 has its own switch");
+    let delay = ui.get_go_pedals().row_data(3).unwrap();
+    assert!(delay.on);
+    assert_eq!(delay.type_name, "Tape Echo");
+    ui.invoke_go_block_picked(3);
+    assert_eq!(ui.get_go_knobs().row_data(0).unwrap().display, "375 ms");
+    ui.invoke_go_knob_changed(0, 410);
+    assert_eq!(ui.get_go_knobs().row_data(0).unwrap().display, "410 ms");
+    ui.invoke_go_effect_toggled(3);
+    assert!(!ui.get_go_pedals().row_data(3).unwrap().on);
+    ui.invoke_go_block_picked(0);
+    test_device_event(Event::GoPatch { revision: 4, patch: go_patch(21, 56, 5), mode: Some(Mode::Bass) });
     assert_eq!(ui.get_go_type_options().row_count(), 3);
     assert_eq!(ui.get_go_knobs().row_data(3).unwrap().name, "Low Mid");
     test_device_event(Event::Disconnected("USB disconnected".into()));

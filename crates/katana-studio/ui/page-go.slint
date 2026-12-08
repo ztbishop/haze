@@ -1,5 +1,5 @@
 import { T } from "theme.slint";
-import { PedalView } from "rig.slint";
+import { PedalView, Pedal } from "rig.slint";
 import { Inspector, ParamRow } from "inspector.slint";
 import { Btn } from "widgets.slint";
 import { ComboBox } from "std-widgets.slint";
@@ -10,13 +10,18 @@ export component GoPage inherits VerticalLayout {
     in property <bool> ready;
     in property <string> patch-name;
     in property <[ParamRow]> knobs;
-    in property <string> amp-type;
+    in property <[Pedal]> pedals;
+    in property <string> other-on;
+    in property <int> selected: -1;
     in property <[string]> type-options;
     in property <int> type-index: -1;
     callback refresh();
     callback knob-changed(int, int);
     callback type-changed(int);
-    property <bool> amp-open;
+    callback block-picked(int);
+    callback effect-toggled(int);
+    property <bool> editor-open: selected >= 0 && selected < pedals.length;
+    property <Pedal> active: editor-open ? pedals[selected] : { title: "" };
     property <bool> has-patch: patch-name != "";
 
     vertical-stretch: 1;
@@ -52,34 +57,38 @@ export component GoPage inherits VerticalLayout {
         Rectangle { horizontal-stretch: 1; }
     }
 
-    if root.has-patch: HorizontalLayout {
-        padding-left: 6px;
-        spacing: 24px;
-        height: 172px;
-        PedalView {
-            width: 112px;
-            p: { title: "AMP", type-name: root.amp-type, is-amp: true, on: true, hue: #574638, ink: #f2e7d9 };
-            selected: root.amp-open;
-            clicked => { root.amp-open = true; }
+    if root.has-patch: VerticalLayout {
+        spacing: 10px;
+        HorizontalLayout {
+            padding-left: 6px;
+            spacing: 18px;
+            height: 172px;
+            for p[i] in root.pedals: PedalView {
+                width: 112px;
+                p: p;
+                selected: i == root.selected;
+                clicked => { root.block-picked(i); }
+                toggled => { if root.ready { root.effect-toggled(i); } }
+            }
+            Rectangle { horizontal-stretch: 1; }
         }
         Text {
-            horizontal-stretch: 1;
-            vertical-alignment: center;
             color: T.text-2;
             text: !root.connected ? "GO disconnected"
                 : root.loading ? "Reading patch…"
                 : !root.ready ? "Patch unavailable. Try Refresh patch."
-                : root.amp-open ? "Changes apply to the active patch." : "Click Amp to edit it.";
+                : root.other-on != "" ? "Also on: " + root.other-on
+                : "Click a block to edit it.";
             wrap: word-wrap;
         }
     }
 
-    if root.has-patch && root.amp-open: VerticalLayout {
+    if root.has-patch && root.editor-open: VerticalLayout {
         spacing: 12px;
         HorizontalLayout {
             spacing: 10px;
             Text {
-                text: "Amp type";
+                text: root.active.title + " type";
                 vertical-alignment: center;
                 color: T.text;
             }
@@ -98,17 +107,20 @@ export component GoPage inherits VerticalLayout {
             Inspector {
                 width: parent.width;
                 height: parent.height;
-                title: "Amp";
-                hue: #574638;
-                ink: #f2e7d9;
-                kind: 5;
+                title: root.active.title;
+                hue: root.active.hue;
+                ink: root.active.ink;
+                kind: root.active.kind;
+                has-sw: root.active.has-sw;
+                on: root.active.on;
                 params: root.knobs;
                 params-h: 92;
                 cols: Math.max(1, root.knobs.length);
                 param(i, v) => { root.knob-changed(i, v); }
+                toggle(v) => { root.effect-toggled(root.selected); }
             }
             if !root.ready: TouchArea { }
         }
     }
-    if !root.has-patch || !root.amp-open: Rectangle { vertical-stretch: 1; }
+    if !root.has-patch || !root.editor-open: Rectangle { vertical-stretch: 1; }
 }

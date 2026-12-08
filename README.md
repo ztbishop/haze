@@ -215,7 +215,9 @@ The screen shows the current patch, and the **Amp** block shows its current amp 
 Click it to change the type or turn **Gain**, **Volume**, **Bass**, **Middle**, and **Treble** while playing.
 Bass mode has separate **Low Mid** and **High Mid** controls.
 **Refresh patch** reads the active settings back from the GO. Edits are temporary.
-The GO preview reads and edits its active patch. Preset slots and the full pedalboard are available for MkII and Gen 3.
+**Booster**, **Delay 1**, **Delay 2**, and **Reverb** show their type and on/off state.
+Click a block to open its controls or click its footswitch to toggle it. Any other active effects are listed below the blocks.
+Preset slots and the full pedalboard are available for MkII and Gen 3.
 The two GO commands above operate on the same live edit buffer.
 For a smaller build of the same GO commands, run `cargo build --release --locked -p katana-midi --bin haze-go`
 and use `haze-go` or `haze-go gain 35`. The USB messages and patch layout follow the

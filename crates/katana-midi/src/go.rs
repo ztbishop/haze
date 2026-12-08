@@ -6,10 +6,14 @@ use std::collections::BTreeMap;
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
+mod effects;
+pub use effects::{Effect, EffectField};
+
 const MODEL: &[u8] = &[0x01, 0x05, 0x0d];
 pub(super) const ID_REQUEST: &[u8] = &[0xf0, 0x7e, 0x00, 0x06, 0x01, 0xf7];
 const TEMP: u32 = lin(0x2000_0000);
 const AMP: u32 = lin(0x2000_2000);
+const SWITCHES: u32 = lin(0x2000_3000);
 pub(super) const MODE_ADDR: u32 = lin(0x1001_3000);
 const PATCH_SPAN: u32 = lin(0x0004_7f7f);
 const BLOCK_STRIDE: u32 = lin(0x0000_1000);
@@ -20,15 +24,80 @@ const LENGTHS: [usize; 30] = [
     14, 1, 2, 2, 2, 7, 15, 3, 3, 11, 11, 11, 11, 3, 5,
 ];
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CurrentPatch {
     pub name: String,
     pub amp: [u8; 14],
+    switches: [u8; 7],
+    booster: [u8; 8],
+    delay1: [u8; 17],
+    delay2: [u8; 17],
+    reverb: [u8; 13],
+    utilities: [bool; 6],
 }
 
 impl CurrentPatch {
     pub fn value(&self, control: AmpControl) -> u8 {
         self.amp[control as usize]
+    }
+
+    pub fn other_effects_on(&self, mode: Mode) -> impl Iterator<Item = &'static str> + '_ {
+        let switches = [
+            ("Mod", self.switches[1] == 1),
+            ("FX", self.switches[2] == 1),
+            ("Compressor", mode == Mode::Bass && self.switches[6] == 1),
+        ];
+        switches.into_iter()
+            .chain(["Solo", "Pedal FX", "EQ 1", "EQ 2", "Noise Suppressor", "Send/Return"]
+                .into_iter().zip(self.utilities))
+            .filter_map(|(name, on)| on.then_some(name))
+    }
+
+    pub fn apply(&mut self, mode: Mode, control: Control, value: i16) -> bool {
+        let Some((address, bytes)) = control.encode(mode, value) else { return false };
+        match control {
+            Control::Amp(control) => self.amp[control as usize] = bytes[0],
+            Control::Fx(effect, _) => effect.set_value(self, address, &bytes),
+        }
+        true
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Control {
+    Amp(AmpControl),
+    Fx(Effect, EffectField),
+}
+
+impl Control {
+    pub fn value(self, patch: &CurrentPatch) -> i16 {
+        match self {
+            Self::Amp(control) => i16::from(patch.value(control)),
+            Self::Fx(effect, field) => effect.value(patch, field),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Amp(control) => control.label(),
+            Self::Fx(effect, EffectField::Knob(i)) =>
+                effect.knobs().get(i as usize).map_or(effect.label(), |knob| knob.name),
+            Self::Fx(effect, _) => effect.label(),
+        }
+    }
+
+    pub(super) fn is_type(self) -> bool {
+        matches!(self, Self::Amp(AmpControl::Type) | Self::Fx(_, EffectField::Type))
+    }
+
+    fn encode(self, mode: Mode, value: i16) -> Option<(u32, Vec<u8>)> {
+        match self {
+            Self::Amp(control) => {
+                let value = u8::try_from(value).ok()?;
+                mode.accepts(control, value).then(|| (AMP + control as u32, vec![value]))
+            }
+            Self::Fx(effect, field) => effect.encode(field, mode, value),
+        }
     }
 }
 
@@ -106,8 +175,10 @@ impl PatchReply {
         let section = (relative / BLOCK_STRIDE) as usize;
         let length = *LENGTHS.get(section)?;
         let offset = (relative % BLOCK_STRIDE) as usize;
-        // Amp write echoes can arrive alongside a bulk read.
-        if (section == 2 && packet.data.len() == 1) || offset + packet.data.len() > length
+        // Parameter DT1 echoes are shorter than their bulk section.
+        let edit_echo = matches!(section, 2..=4 | 10..=12) && packet.data.len() == 1
+            || matches!(section, 10 | 11) && offset == 1 && packet.data.len() == 4;
+        if edit_echo || offset + packet.data.len() > length
             || (self.packets.is_empty() && packet.addr != TEMP)
         {
             return None;
@@ -136,12 +207,30 @@ impl PatchReply {
     fn finish(&self) -> Result<CurrentPatch, String> {
         self.complete()?;
         let name = self.packets[&TEMP].get(4..20).ok_or("Missing patch name")?;
-        let mut amp = [0; 14];
-        for (&address, bytes) in self.packets.range(AMP..AMP + amp.len() as u32) {
-            let start = (address - AMP) as usize;
-            amp[start..start + bytes.len()].copy_from_slice(bytes);
+        Ok(CurrentPatch {
+            name: String::from_utf8_lossy(name).trim_end_matches([' ', '\0']).to_owned(),
+            amp: self.block(AMP),
+            switches: self.block(SWITCHES),
+            booster: self.block(Effect::Booster.address()),
+            delay1: self.block(Effect::Delay1.address()),
+            delay2: self.block(Effect::Delay2.address()),
+            reverb: self.block(Effect::Reverb.address()),
+            utilities: [0x2001_5000, 0x2002_4001, 0x2002_6000, 0x2002_7000, 0x2003_4000, 0x2003_5000]
+                .map(|address| {
+                    let address = lin(address);
+                    self.packets.range(..=address).next_back()
+                        .and_then(|(&start, bytes)| bytes.get((address - start) as usize)) == Some(&1)
+                }),
+        })
+    }
+
+    fn block<const N: usize>(&self, address: u32) -> [u8; N] {
+        let mut data = [0; N];
+        for (&start, bytes) in self.packets.range(address..address + N as u32) {
+            let offset = (start - address) as usize;
+            data[offset..offset + bytes.len()].copy_from_slice(bytes);
         }
-        Ok(CurrentPatch { name: String::from_utf8_lossy(name).trim_end_matches([' ', '\0']).to_owned(), amp })
+        data
     }
 }
 
@@ -178,6 +267,11 @@ pub(super) fn request_patch(dev: u8) -> Vec<u8> {
 
 pub(super) fn set_amp(dev: u8, control: AmpControl, value: u8) -> Vec<u8> {
     sysex::dt1_model(MODEL, dev, AMP + control as u32, &[value])
+}
+
+pub(super) fn set_control(dev: u8, mode: Mode, control: Control, value: i16) -> Option<Vec<u8>> {
+    let (address, bytes) = control.encode(mode, value)?;
+    Some(sysex::dt1_model(MODEL, dev, address, &bytes))
 }
 
 pub(super) fn request_mode(dev: u8) -> Vec<u8> {
@@ -281,6 +375,14 @@ mod tests {
                 bytes.copy_from_slice(&[59, 38, 0, 41, 53, 66, 22, 0, 33, 0, 0, 0, 4, 0]);
                 tx.send(set_amp(0x10, AmpControl::Type, 2)).unwrap();
             }
+            if addr == SWITCHES {
+                bytes.copy_from_slice(&[1, 1, 0, 0, 1, 1, 0]);
+                tx.send(sysex::dt1_model(MODEL, 0x10, SWITCHES + 3, &[1])).unwrap();
+            }
+            if addr == Effect::Delay2.address() {
+                bytes[..5].copy_from_slice(&[4, 0, 1, 7, 7]); // Tape Echo at 375 ms
+                tx.send(sysex::dt1_model(MODEL, 0x10, addr + 1, &[0, 1, 0, 0])).unwrap();
+            }
             let chunk_size = if index == 9 { 128 } else { len };
             for (i, chunk) in bytes.chunks(chunk_size).enumerate() {
                 tx.send(sysex::dt1_model(MODEL, 0x10, addr + (i * chunk_size) as u32, chunk)).unwrap();
@@ -296,11 +398,37 @@ mod tests {
         assert_eq!([AmpControl::Type, AmpControl::Gain, AmpControl::Volume, AmpControl::Bass,
             AmpControl::Middle, AmpControl::Treble].map(|control| patch.value(control)), [4, 59, 38, 41, 53, 66]);
         assert_eq!(sysex::addr_bytes(parse_dt1(0x10, &set_amp(0x10, AmpControl::Type, 4)).unwrap().addr), [0x20, 0, 0x20, 0x0c]);
+        assert_eq!(patch.other_effects_on(Mode::Guitar).collect::<Vec<_>>(), ["Mod"]);
+        assert_eq!(Effect::Delay1.value(&patch, EffectField::On), 0);
+        assert_eq!(Effect::Delay2.value(&patch, EffectField::On), 1);
+        assert_eq!(Effect::Delay2.value(&patch, EffectField::Type), 4);
+        assert_eq!(Effect::Delay2.value(&patch, EffectField::Knob(0)), 375);
     }
 
     #[test]
     fn rejects_a_partial_patch_even_if_name_and_gain_arrived() {
         assert!(read_reply(&patch_reply(Some(8)), 0x10).unwrap_err().contains("0 of 245"));
+    }
+
+    #[test]
+    fn go_effect_edit_addresses_and_units() {
+        let mut patch = CurrentPatch::default();
+        let controls = [
+            (Control::Fx(Effect::Booster, EffectField::Knob(1)), -17, [0x20, 0, 0x40, 3], &[33][..]),
+            (Control::Fx(Effect::Delay2, EffectField::Knob(0)), 1500, [0x20, 1, 0x30, 1], &[0, 5, 13, 12]),
+            (Control::Fx(Effect::Reverb, EffectField::Knob(0)), 25, [0x20, 1, 0x40, 2], &[24]),
+            (Control::Fx(Effect::Delay1, EffectField::On), 1, [0x20, 0, 0x30, 3], &[1]),
+        ];
+        for (control, value, address, bytes) in controls {
+            let msg = set_control(0x10, Mode::Guitar, control, value).unwrap();
+            let packet = parse_dt1(0x10, &msg).unwrap();
+            assert_eq!(sysex::addr_bytes(packet.addr), address);
+            assert_eq!(packet.data, bytes);
+            assert!(patch.apply(Mode::Guitar, control, value));
+            assert_eq!(control.value(&patch), value);
+        }
+        assert_eq!(Effect::Delay2.value(&patch, EffectField::On), 0);
+        assert!(!patch.apply(Mode::Bass, Control::Fx(Effect::Booster, EffectField::Type), 7));
     }
 }
 

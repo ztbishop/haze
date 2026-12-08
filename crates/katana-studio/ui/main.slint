@@ -179,13 +179,17 @@ export component MainWindow inherits Window {
     in property <bool> go-ready;
     in property <string> go-name;
     in property <[ParamRow]> go-knobs;
-    in property <string> go-amp-type;
+    in property <[Pedal]> go-pedals;
+    in property <string> go-other-on;
+    in property <int> go-selected: -1;
     in property <[string]> go-type-options;
     in property <int> go-type-index: -1;
     property <bool> go-active: go-present && hw-mode;
     callback go-refresh();
     callback go-knob-changed(int, int);
     callback go-type-changed(int);
+    callback go-block-picked(int);
+    callback go-effect-toggled(int);
     in property <[Slot]> slots;
     in property <string> busy-text;
     in property <float> busy-progress: -1;
@@ -483,12 +487,16 @@ export component MainWindow inherits Window {
                 ready: go-ready;
                 patch-name: go-name;
                 knobs: go-knobs;
-                amp-type: go-amp-type;
+                pedals: go-pedals;
+                other-on: go-other-on;
+                selected: go-selected;
                 type-options: go-type-options;
                 type-index: go-type-index;
                 refresh => { root.go-refresh(); }
                 knob-changed(i, value) => { root.go-knob-changed(i, value); }
                 type-changed(i) => { root.go-type-changed(i); }
+                block-picked(i) => { root.go-block-picked(i); }
+                effect-toggled(i) => { root.go-effect-toggled(i); }
             }
             if page == 0 && !go-active: VerticalLayout {
             vertical-stretch: 1;

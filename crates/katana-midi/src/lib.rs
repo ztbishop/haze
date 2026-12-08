@@ -29,7 +29,7 @@ pub enum Cmd {
     ReadSlot(u8),
     ReadAllSlots,
     ReadTemp,
-    SetGoAmp { revision: u64, request: u64, control: go::AmpControl, value: u8 },
+    SetGoControl { revision: u64, request: u64, control: go::Control, value: i16 },
     SelectSlot(u8),
     /// A MIDI device node appeared or vanished (from the hotplug watcher).
     Hotplug,
@@ -43,7 +43,7 @@ pub enum Event {
     GoConnected,
     GoLoading,
     GoPatch { revision: u64, patch: go::CurrentPatch, mode: Option<go::Mode> },
-    GoAmpEdited { revision: u64, request: u64, control: go::AmpControl, requested: u8, patch: go::CurrentPatch },
+    GoEdited { revision: u64, request: u64, control: go::Control, requested: i16, patch: go::CurrentPatch },
     Disconnected(String),
     SlotNames(Vec<String>),
     CurrentSlot(u8),
@@ -174,7 +174,7 @@ impl Actor {
     }
 
     fn handle(&mut self, c: Cmd) -> Result<(), String> {
-        if matches!(c, Cmd::SetGoAmp { .. }) && !self.is_go() {
+        if matches!(c, Cmd::SetGoControl { .. }) && !self.is_go() {
             return Ok(()); // a queued move from a GO that disconnected
         }
         if !matches!(c, Cmd::Connect | Cmd::Hotplug) && self.conn.is_none() {
@@ -183,7 +183,7 @@ impl Actor {
         if self.is_go() {
             return match c {
                 Cmd::ReadTemp => self.refresh_go(),
-                Cmd::SetGoAmp { revision, request, control, value } => self.set_go_amp(revision, request, control, value),
+                Cmd::SetGoControl { revision, request, control, value } => self.set_go_control(revision, request, control, value),
                 Cmd::Connect => self.connect(false),
                 Cmd::Hotplug => {
                     if self.raw_send(go::ID_REQUEST).is_ok()
@@ -193,7 +193,7 @@ impl Actor {
                     }
                     self.connect(false)
                 }
-                _ => Err("This KATANA:GO preview supports live amp controls".into()),
+                _ => Err("The KATANA:GO editor supports the live amp and effect controls".into()),
             };
         }
         match c {
@@ -292,7 +292,7 @@ impl Actor {
                 self.queue_read_temp();
                 Ok(())
             }
-            Cmd::Shutdown | Cmd::SetGoAmp { .. } => Ok(()),
+            Cmd::Shutdown | Cmd::SetGoControl { .. } => Ok(()),
         }
     }
 
@@ -461,12 +461,12 @@ impl Actor {
         Ok(())
     }
 
-    fn set_go_amp(&mut self, revision: u64, mut request: u64, control: go::AmpControl, mut value: u8) -> Result<(), String> {
+    fn set_go_control(&mut self, revision: u64, mut request: u64, control: go::Control, mut value: i16) -> Result<(), String> {
         // Keep the latest move for this knob without overtaking an edit to another control.
         loop {
             let next = self.pending.pop_front().map(Msg::Cmd).or_else(|| self.rx.try_recv().ok());
             match next {
-                Some(Msg::Cmd(Cmd::SetGoAmp { revision: r, request: n, control: c, value: v }))
+                Some(Msg::Cmd(Cmd::SetGoControl { revision: r, request: n, control: c, value: v }))
                     if r == revision && c == control => {
                     request = n;
                     value = v;
@@ -479,13 +479,14 @@ impl Actor {
                 None => break,
             }
         }
-        if !self.go_ready || revision != self.go_revision
-            || !self.go_mode.is_some_and(|mode| mode.accepts(control, value))
-        {
+        if !self.go_ready || revision != self.go_revision {
             return Ok(());
         }
-        self.raw_send(&go::set_amp(self.dev(), control, value))?;
-        if control == go::AmpControl::Type {
+        let Some(write) = self.go_mode.and_then(|mode| go::set_control(self.dev(), mode, control, value)) else {
+            return Err(format!("Invalid GO value for {}", control.label()));
+        };
+        self.raw_send(&write)?;
+        if control.is_type() {
             thread::sleep(TYPE_RELOAD);
         }
         let patch = match self.read_go_patch() {
@@ -496,7 +497,7 @@ impl Actor {
             }
         };
         if revision == self.go_revision {
-            (self.emit)(Event::GoAmpEdited { revision, request, control, requested: value, patch });
+            (self.emit)(Event::GoEdited { revision, request, control, requested: value, patch });
         }
         Ok(())
     }
