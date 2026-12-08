@@ -7,6 +7,7 @@
 //! `haze dump <tone>`        every parameter as BLOCK.PRM=value
 //! `haze probe [tone]`       hardware check: connect, identity, channel names (audition with a tone)
 //! `haze sysex-dump [port]`  read-only SysEx report of the amp on USB, for unsupported models
+//! `haze go [gain 0..100]`  read the KATANA:GO edit buffer or set its temporary gain
 //! `haze import-ir <wav|dir>` copy cabinet IRs (e.g. a Tone3000 pack) into the IR library
 //! `haze list-ir`            print the IR library
 //! `haze tone3000 [--amp]`   pick an IR pack (or a NAM amp capture) on TONE3000 in the browser, download it into the library
@@ -60,6 +61,9 @@ fn main() {
     #[cfg(windows)]
     if !args.is_empty() {
         attach_console();
+    }
+    if args.first().map(String::as_str) == Some("go") {
+        std::process::exit(katana_midi::go::run(&args[1..]));
     }
     let root = std::env::var_os("KATANA_STUDIO_LIBRARY").map(Into::into).unwrap_or_else(Library::default_root);
     let mut lib = match Library::open(&root) {

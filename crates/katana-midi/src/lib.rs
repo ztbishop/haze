@@ -6,6 +6,7 @@
 
 mod dump;
 pub use dump::sysex_dump;
+pub mod go;
 
 use katana_core::patch::Patch;
 use katana_core::sysex::{self, Identity};
@@ -413,7 +414,7 @@ impl Actor {
         let Some((id, model)) = self.wait_midi(Duration::from_millis(1500), katana) else {
             self.conn = None;
             (self.emit)(Event::Disconnected(
-                "The amp does not answer as a KATANA MkII or Gen 3. Other models are not supported yet: `haze sysex-dump` makes a report".into(),
+                "The amp did not identify as a MkII or Gen 3. For KATANA:GO use `haze go`. For other models use `haze sysex-dump`.".into(),
             ));
             return Ok(());
         };

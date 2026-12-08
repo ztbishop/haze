@@ -206,7 +206,15 @@ haze tone3000                           # pick an IR pack on TONE3000 in the bro
 haze tone3000 --amp                     # the same for a NAM amp capture
 haze nam-bench [file.nam …]             # CPU of the chain with NAM captures (48 kHz, 64 frames)
 haze sysex-dump                         # read-only report of the amp on USB, for unsupported models
+haze go                                 # KATANA:GO on USB: read current patch and show its name and gain
+haze go gain 35                         # set the active patch's gain (0–100) and verify by reading it back
 ```
+
+**KATANA:GO USB preview.** These two commands operate on the live edit buffer.
+Gain changes are temporary. The desktop pedalboard and preset librarian still target the MkII and Gen 3.
+For a smaller build of the same GO commands, run `cargo build --release --locked -p katana-midi --bin haze-go`
+and use `haze-go` or `haze-go gain 35`. The USB messages and patch layout follow the
+[GO edition of FXFloorBoard](https://sourceforge.net/projects/fxfloorboard/files/KatanaFxFloorBoard/Katana%20FxFloorBoard%20for%20GO%20Desktop/).
 
 **Cabinet IRs.** The PC engine plays any cabinet IR (`.wav`, up to 170 ms). Paste a file or a folder
 into the field on the Practice page, or use `haze import-ir`: folders are copied into the IR library
