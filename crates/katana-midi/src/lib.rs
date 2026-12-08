@@ -29,7 +29,7 @@ pub enum Cmd {
     ReadSlot(u8),
     ReadAllSlots,
     ReadTemp,
-    SetGoGain { revision: u64, request: u64, gain: u8 },
+    SetGoAmp { revision: u64, request: u64, control: go::AmpControl, value: u8 },
     SelectSlot(u8),
     /// A MIDI device node appeared or vanished (from the hotplug watcher).
     Hotplug,
@@ -42,8 +42,8 @@ pub enum Event {
     Connected { port: String, identity: Identity, model: Model },
     GoConnected,
     GoLoading,
-    GoPatch { revision: u64, patch: go::CurrentPatch },
-    GoGain { revision: u64, request: u64, patch: go::CurrentPatch },
+    GoPatch { revision: u64, patch: go::CurrentPatch, mode: Option<go::Mode> },
+    GoAmpEdited { revision: u64, request: u64, control: go::AmpControl, requested: u8, patch: go::CurrentPatch },
     Disconnected(String),
     SlotNames(Vec<String>),
     CurrentSlot(u8),
@@ -77,6 +77,7 @@ impl Device {
             .spawn(move || Actor {
                 rx, tx: tx2, emit: Box::new(emit), conn: None, pending: VecDeque::new(),
                 quiet: Quiet::default(), go_revision: 0, go_ready: false,
+                go_slot: None, go_mode: None,
             }.run())
             .expect("spawn midi thread");
         Device { tx }
@@ -134,6 +135,8 @@ struct Actor {
     quiet: Quiet,
     go_revision: u64,
     go_ready: bool,
+    go_slot: Option<u8>,
+    go_mode: Option<go::Mode>,
 }
 
 const EXPORT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -171,7 +174,7 @@ impl Actor {
     }
 
     fn handle(&mut self, c: Cmd) -> Result<(), String> {
-        if matches!(c, Cmd::SetGoGain { .. }) && !self.is_go() {
+        if matches!(c, Cmd::SetGoAmp { .. }) && !self.is_go() {
             return Ok(()); // a queued move from a GO that disconnected
         }
         if !matches!(c, Cmd::Connect | Cmd::Hotplug) && self.conn.is_none() {
@@ -180,7 +183,7 @@ impl Actor {
         if self.is_go() {
             return match c {
                 Cmd::ReadTemp => self.refresh_go(),
-                Cmd::SetGoGain { revision, request, gain } => self.set_go_gain(revision, request, gain),
+                Cmd::SetGoAmp { revision, request, control, value } => self.set_go_amp(revision, request, control, value),
                 Cmd::Connect => self.connect(false),
                 Cmd::Hotplug => {
                     if self.raw_send(go::ID_REQUEST).is_ok()
@@ -190,7 +193,7 @@ impl Actor {
                     }
                     self.connect(false)
                 }
-                _ => Err("This KATANA:GO preview supports live gain editing".into()),
+                _ => Err("This KATANA:GO preview supports live amp controls".into()),
             };
         }
         match c {
@@ -289,7 +292,7 @@ impl Actor {
                 self.queue_read_temp();
                 Ok(())
             }
-            Cmd::Shutdown | Cmd::SetGoGain { .. } => Ok(()),
+            Cmd::Shutdown | Cmd::SetGoAmp { .. } => Ok(()),
         }
     }
 
@@ -314,6 +317,8 @@ impl Actor {
             let _ = conn.out.send(&message);
         }
         self.go_ready = false;
+        self.go_slot = None;
+        self.go_mode = None;
     }
 
     /// A patch only loads into the model it was made for: the address maps differ.
@@ -449,20 +454,22 @@ impl Actor {
         let revision = self.go_revision;
         let patch = self.read_go_patch()?;
         if revision == self.go_revision {
+            self.go_mode = self.go_mode.or_else(|| go::Mode::from_amp_type(patch.value(go::AmpControl::Type)));
             self.go_ready = true;
-            (self.emit)(Event::GoPatch { revision, patch });
+            (self.emit)(Event::GoPatch { revision, patch, mode: self.go_mode });
         }
         Ok(())
     }
 
-    fn set_go_gain(&mut self, revision: u64, mut request: u64, mut gain: u8) -> Result<(), String> {
-        // Keep the latest move before the next non-gain command; writes never overtake a refresh.
+    fn set_go_amp(&mut self, revision: u64, mut request: u64, control: go::AmpControl, mut value: u8) -> Result<(), String> {
+        // Keep the latest move for this knob without overtaking an edit to another control.
         loop {
             let next = self.pending.pop_front().map(Msg::Cmd).or_else(|| self.rx.try_recv().ok());
             match next {
-                Some(Msg::Cmd(Cmd::SetGoGain { revision: r, request: n, gain: v })) if r == revision => {
+                Some(Msg::Cmd(Cmd::SetGoAmp { revision: r, request: n, control: c, value: v }))
+                    if r == revision && c == control => {
                     request = n;
-                    gain = v;
+                    value = v;
                 }
                 Some(Msg::Midi(m)) => {
                     self.on_unsolicited(&m);
@@ -472,10 +479,15 @@ impl Actor {
                 None => break,
             }
         }
-        if !self.go_ready || revision != self.go_revision || gain > 100 {
+        if !self.go_ready || revision != self.go_revision
+            || !self.go_mode.is_some_and(|mode| mode.accepts(control, value))
+        {
             return Ok(());
         }
-        self.raw_send(&go::set_gain(self.dev(), gain))?;
+        self.raw_send(&go::set_amp(self.dev(), control, value))?;
+        if control == go::AmpControl::Type {
+            thread::sleep(TYPE_RELOAD);
+        }
         let patch = match self.read_go_patch() {
             Ok(patch) => patch,
             Err(e) => {
@@ -484,7 +496,7 @@ impl Actor {
             }
         };
         if revision == self.go_revision {
-            (self.emit)(Event::GoGain { revision, request, patch });
+            (self.emit)(Event::GoAmpEdited { revision, request, control, requested: value, patch });
         }
         Ok(())
     }
@@ -535,6 +547,22 @@ impl Actor {
             (self.emit)(Event::GoConnected);
             self.raw_send(&go::editor_mode(id.dev, true))?;
             thread::sleep(Duration::from_millis(150));
+            self.raw_send(&go::request_mode(id.dev))?;
+            self.go_mode = self.wait_midi(RQ1_TIMEOUT, |msg| {
+                let data = go::parse_dt1(id.dev, msg)?;
+                if data.addr != go::MODE_ADDR { return None; }
+                match data.data.as_slice() {
+                    [0] => Some(go::Mode::Guitar),
+                    [1] => Some(go::Mode::Bass),
+                    _ => None,
+                }
+            });
+            // The GO periodically sends its slot number even while idle. Establish
+            // the baseline before showing the patch so the first repeat is quiet.
+            self.raw_send(&go::request_slot(id.dev))?;
+            if let Some(slot) = self.wait_midi(RQ1_TIMEOUT, |msg| go::reported_slot(id.dev, msg)) {
+                self.go_slot = Some(slot);
+            }
             self.queue_read_temp();
             return Ok(());
         };
@@ -556,7 +584,8 @@ impl Actor {
 
     fn on_unsolicited(&mut self, m: &[u8]) {
         if self.is_go() {
-            if go::reports_patch_change(self.dev(), m) {
+            if let Some(slot) = go::reported_slot(self.dev(), m).filter(|slot| Some(*slot) != self.go_slot) {
+                self.go_slot = Some(slot);
                 self.invalidate_go_patch();
                 self.queue_read_temp();
             }

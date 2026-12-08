@@ -178,10 +178,14 @@ export component MainWindow inherits Window {
     in property <bool> go-loading;
     in property <bool> go-ready;
     in property <string> go-name;
-    in property <[ParamRow]> go-gain-rows;
+    in property <[ParamRow]> go-knobs;
+    in property <string> go-amp-type;
+    in property <[string]> go-type-options;
+    in property <int> go-type-index: -1;
     property <bool> go-active: go-present && hw-mode;
     callback go-refresh();
-    callback go-gain-changed(int);
+    callback go-knob-changed(int, int);
+    callback go-type-changed(int);
     in property <[Slot]> slots;
     in property <string> busy-text;
     in property <float> busy-progress: -1;
@@ -478,9 +482,13 @@ export component MainWindow inherits Window {
                 loading: go-loading;
                 ready: go-ready;
                 patch-name: go-name;
-                gain-rows: go-gain-rows;
+                knobs: go-knobs;
+                amp-type: go-amp-type;
+                type-options: go-type-options;
+                type-index: go-type-index;
                 refresh => { root.go-refresh(); }
-                gain-changed(value) => { root.go-gain-changed(value); }
+                knob-changed(i, value) => { root.go-knob-changed(i, value); }
+                type-changed(i) => { root.go-type-changed(i); }
             }
             if page == 0 && !go-active: VerticalLayout {
             vertical-stretch: 1;

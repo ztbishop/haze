@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 const MODEL: &[u8] = &[0x01, 0x05, 0x0d];
 pub(super) const ID_REQUEST: &[u8] = &[0xf0, 0x7e, 0x00, 0x06, 0x01, 0xf7];
 const TEMP: u32 = lin(0x2000_0000);
-const GAIN: u32 = lin(0x2000_2000);
+const AMP: u32 = lin(0x2000_2000);
+pub(super) const MODE_ADDR: u32 = lin(0x1001_3000);
 const PATCH_SPAN: u32 = lin(0x0004_7f7f);
 const BLOCK_STRIDE: u32 = lin(0x0000_1000);
 // The bulk reply skips unmapped addresses. Longer effect sections may arrive
@@ -22,7 +23,76 @@ const LENGTHS: [usize; 30] = [
 #[derive(Debug, Clone)]
 pub struct CurrentPatch {
     pub name: String,
-    pub gain: u8,
+    pub amp: [u8; 14],
+}
+
+impl CurrentPatch {
+    pub fn value(&self, control: AmpControl) -> u8 {
+        self.amp[control as usize]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AmpControl {
+    Gain = 0,
+    Volume = 1,
+    Bass = 3,
+    Middle = 4,
+    Treble = 5,
+    LowMid = 6,
+    HighMid = 8,
+    Type = 12,
+}
+
+impl AmpControl {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Gain => "Gain",
+            Self::Volume => "Volume",
+            Self::Bass => "Bass",
+            Self::Middle => "Middle",
+            Self::Treble => "Treble",
+            Self::LowMid => "Low Mid",
+            Self::HighMid => "High Mid",
+            Self::Type => "Amp type",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode { Guitar, Bass }
+
+impl Mode {
+    pub fn from_amp_type(value: u8) -> Option<Self> {
+        match value {
+            0..=4 => Some(Self::Guitar),
+            5..=7 => Some(Self::Bass),
+            _ => None,
+        }
+    }
+
+    pub fn amp_types(self) -> &'static [(u8, &'static str)] {
+        match self {
+            Self::Guitar => &[(0, "Acoustic"), (1, "Clean"), (2, "Crunch"), (3, "Lead"), (4, "Brown")],
+            Self::Bass => &[(5, "Bass Modern"), (6, "Bass Flat"), (7, "Bass Vintage")],
+        }
+    }
+
+    pub fn knobs(self) -> &'static [AmpControl] {
+        use AmpControl::*;
+        match self {
+            Self::Guitar => &[Gain, Volume, Bass, Middle, Treble],
+            Self::Bass => &[Gain, Volume, Bass, LowMid, HighMid, Treble],
+        }
+    }
+
+    pub fn accepts(self, control: AmpControl, value: u8) -> bool {
+        match control {
+            AmpControl::Type => self.amp_types().iter().any(|(code, _)| *code == value),
+            AmpControl::Gain => value <= 120,
+            _ => self.knobs().contains(&control) && value <= 100,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -36,8 +106,8 @@ impl PatchReply {
         let section = (relative / BLOCK_STRIDE) as usize;
         let length = *LENGTHS.get(section)?;
         let offset = (relative % BLOCK_STRIDE) as usize;
-        // Our one-byte gain write can echo alongside a bulk read.
-        if (packet.addr == GAIN && packet.data.len() == 1) || offset + packet.data.len() > length
+        // Amp write echoes can arrive alongside a bulk read.
+        if (section == 2 && packet.data.len() == 1) || offset + packet.data.len() > length
             || (self.packets.is_empty() && packet.addr != TEMP)
         {
             return None;
@@ -66,11 +136,12 @@ impl PatchReply {
     fn finish(&self) -> Result<CurrentPatch, String> {
         self.complete()?;
         let name = self.packets[&TEMP].get(4..20).ok_or("Missing patch name")?;
-        let gain = self.packets[&GAIN][0];
-        if gain > 100 {
-            return Err(format!("GO returned an invalid gain ({gain})"));
+        let mut amp = [0; 14];
+        for (&address, bytes) in self.packets.range(AMP..AMP + amp.len() as u32) {
+            let start = (address - AMP) as usize;
+            amp[start..start + bytes.len()].copy_from_slice(bytes);
         }
-        Ok(CurrentPatch { name: String::from_utf8_lossy(name).trim_end_matches([' ', '\0']).to_owned(), gain })
+        Ok(CurrentPatch { name: String::from_utf8_lossy(name).trim_end_matches([' ', '\0']).to_owned(), amp })
     }
 }
 
@@ -105,8 +176,16 @@ pub(super) fn request_patch(dev: u8) -> Vec<u8> {
     sysex::rq1_model(MODEL, dev, TEMP, PATCH_SPAN)
 }
 
-pub(super) fn set_gain(dev: u8, gain: u8) -> Vec<u8> {
-    sysex::dt1_model(MODEL, dev, GAIN, &[gain])
+pub(super) fn set_amp(dev: u8, control: AmpControl, value: u8) -> Vec<u8> {
+    sysex::dt1_model(MODEL, dev, AMP + control as u32, &[value])
+}
+
+pub(super) fn request_mode(dev: u8) -> Vec<u8> {
+    sysex::rq1_model(MODEL, dev, MODE_ADDR, 1)
+}
+
+pub(super) fn request_slot(dev: u8) -> Vec<u8> {
+    sysex::rq1_model(MODEL, dev, 0, 1)
 }
 
 pub(super) fn editor_mode(dev: u8, on: bool) -> Vec<u8> {
@@ -117,8 +196,12 @@ pub(super) fn parse_dt1(dev: u8, msg: &[u8]) -> Option<sysex::Dt1> {
     (msg.get(2) == Some(&dev)).then(|| sysex::parse_dt1_model(MODEL, msg)).flatten()
 }
 
-pub(super) fn reports_patch_change(dev: u8, msg: &[u8]) -> bool {
-    parse_dt1(dev, msg).is_some_and(|d| matches!(d.addr, 0 | sysex::PATCH_SELECT) && d.data.len() <= 2)
+pub(super) fn reported_slot(dev: u8, msg: &[u8]) -> Option<u8> {
+    let packet = parse_dt1(dev, msg)?;
+    match (packet.addr, packet.data.as_slice()) {
+        (0, [slot]) | (sysex::PATCH_SELECT, [_, slot]) => Some(*slot),
+        _ => None,
+    }
 }
 
 fn read_patch(out: &mut midir::MidiOutputConnection, rx: &Receiver<Vec<u8>>, dev: u8) -> Result<CurrentPatch, String> {
@@ -157,13 +240,16 @@ fn session(gain: Option<u8>) -> Result<(), String> {
             break id.dev;
         }
     };
-    let CurrentPatch { name, gain: original } = read_patch(&mut out, &rx, dev)?;
+    let patch = read_patch(&mut out, &rx, dev)?;
+    let name = &patch.name;
+    let original = patch.value(AmpControl::Gain);
     println!("{name} | gain {original}");
     if let Some(value) = gain {
-        out.send(&set_gain(dev, value)).map_err(|e| e.to_string())?;
-        let CurrentPatch { name: after_name, gain: actual } = read_patch(&mut out, &rx, dev)?;
-        if after_name != name || actual != value {
-            return Err(format!("Gain verification failed: GO reports {after_name} | gain {actual}"));
+        out.send(&set_amp(dev, AmpControl::Gain, value)).map_err(|e| e.to_string())?;
+        let after = read_patch(&mut out, &rx, dev)?;
+        let actual = after.value(AmpControl::Gain);
+        if &after.name != name || actual != value {
+            return Err(format!("Gain verification failed: GO reports {} | gain {actual}", after.name));
         }
         println!("Verified temporary gain {original} -> {actual}");
     }
@@ -185,13 +271,16 @@ mod tests {
     fn patch_reply(omit: Option<usize>) -> Receiver<Vec<u8>> {
         let (tx, rx) = channel();
         // The write echo cannot serve as verification of a new read.
-        tx.send(sysex::dt1_model(MODEL, 0x10, GAIN, &[72])).unwrap();
+        tx.send(set_amp(0x10, AmpControl::Gain, 72)).unwrap();
         for (index, len) in LENGTHS.into_iter().enumerate() {
             if Some(index) == omit { continue; }
             let addr = TEMP + index as u32 * BLOCK_STRIDE;
             let mut bytes = vec![0; len];
             if addr == TEMP { bytes[4..20].copy_from_slice(b"Clean           "); }
-            if addr == GAIN { bytes[0] = 59; }
+            if addr == AMP {
+                bytes.copy_from_slice(&[59, 38, 0, 41, 53, 66, 22, 0, 33, 0, 0, 0, 4, 0]);
+                tx.send(set_amp(0x10, AmpControl::Type, 2)).unwrap();
+            }
             let chunk_size = if index == 9 { 128 } else { len };
             for (i, chunk) in bytes.chunks(chunk_size).enumerate() {
                 tx.send(sysex::dt1_model(MODEL, 0x10, addr + (i * chunk_size) as u32, chunk)).unwrap();
@@ -203,7 +292,10 @@ mod tests {
     #[test]
     fn decodes_the_complete_sparse_edit_buffer() {
         let patch = read_reply(&patch_reply(None), 0x10).unwrap();
-        assert_eq!((patch.name.as_str(), patch.gain), ("Clean", 59));
+        assert_eq!(patch.name, "Clean");
+        assert_eq!([AmpControl::Type, AmpControl::Gain, AmpControl::Volume, AmpControl::Bass,
+            AmpControl::Middle, AmpControl::Treble].map(|control| patch.value(control)), [4, 59, 38, 41, 53, 66]);
+        assert_eq!(sysex::addr_bytes(parse_dt1(0x10, &set_amp(0x10, AmpControl::Type, 4)).unwrap().addr), [0x20, 0, 0x20, 0x0c]);
     }
 
     #[test]

@@ -337,27 +337,45 @@ fn ui_flows() {
 
     // The GO edit buffer is independent of the PC tone and ignores stale verification.
     use crate::app::test_device_event;
-    use katana_midi::{go::CurrentPatch, Event};
-    let go_patch = |gain| CurrentPatch { name: "NATURAL DRIVE".into(), gain };
+    use katana_midi::{go::{AmpControl, CurrentPatch, Mode}, Event};
+    let go_patch = |gain, volume, amp_type| {
+        let mut amp = [0; 14];
+        amp[AmpControl::Gain as usize] = gain;
+        amp[AmpControl::Volume as usize] = volume;
+        amp[AmpControl::Type as usize] = amp_type;
+        CurrentPatch { name: "NATURAL DRIVE".into(), amp }
+    };
     ui.invoke_mode_picked(true);
     test_device_event(Event::GoConnected);
     assert!(ui.get_go_loading() && !ui.get_go_ready());
-    test_device_event(Event::GoPatch { revision: 1, patch: go_patch(30) });
+    test_device_event(Event::GoPatch { revision: 1, patch: go_patch(30, 42, 1), mode: Some(Mode::Guitar) });
     assert_eq!(ui.get_go_name(), "NATURAL DRIVE");
-    let gain = || ui.get_go_gain_rows().row_data(0).unwrap().value;
+    assert_eq!(ui.get_go_amp_type(), "Clean");
+    let gain = || ui.get_go_knobs().row_data(0).unwrap().value;
     assert_eq!(gain(), 30);
-    ui.invoke_go_gain_changed(31);
-    ui.invoke_go_gain_changed(35);
-    test_device_event(Event::GoGain { revision: 1, request: 1, patch: go_patch(31) });
+    ui.invoke_go_knob_changed(0, 31);
+    ui.invoke_go_knob_changed(0, 35);
+    let verified = |revision, request, patch| Event::GoAmpEdited {
+        revision, request, control: AmpControl::Gain, requested: 35, patch
+    };
+    test_device_event(verified(1, 1, go_patch(31, 42, 1)));
     assert_eq!(gain(), 35);
-    test_device_event(Event::GoGain { revision: 1, request: 2, patch: go_patch(34) });
+    test_device_event(verified(1, 2, go_patch(34, 42, 1)));
     assert_eq!(gain(), 34);
     test_device_event(Event::GoLoading);
-    ui.invoke_go_gain_changed(99);
+    ui.invoke_go_knob_changed(0, 99);
     assert_eq!(gain(), 34);
-    test_device_event(Event::GoPatch { revision: 2, patch: go_patch(20) });
-    test_device_event(Event::GoGain { revision: 1, request: 2, patch: go_patch(34) });
+    assert_eq!(ui.get_go_name(), "NATURAL DRIVE", "a pending read keeps the patch visible");
+    test_device_event(Event::GoPatch { revision: 2, patch: go_patch(20, 55, 4), mode: Some(Mode::Guitar) });
+    test_device_event(verified(1, 2, go_patch(34, 42, 1)));
     assert_eq!(gain(), 20);
+    assert_eq!(ui.get_go_knobs().row_data(1).unwrap().value, 55);
+    assert_eq!(ui.get_go_amp_type(), "Brown");
+    ui.invoke_go_type_changed(2);
+    assert_eq!(ui.get_go_amp_type(), "Crunch");
+    test_device_event(Event::GoPatch { revision: 3, patch: go_patch(21, 56, 5), mode: Some(Mode::Bass) });
+    assert_eq!(ui.get_go_type_options().row_count(), 3);
+    assert_eq!(ui.get_go_knobs().row_data(3).unwrap().name, "Low Mid");
     test_device_event(Event::Disconnected("USB disconnected".into()));
     assert!(!ui.get_go_ready() && !ui.get_go_connected());
 

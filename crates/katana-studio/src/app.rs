@@ -10,6 +10,7 @@ use katana_core::sysex::SLOT_LABELS;
 use katana_core::Model as AmpModel;
 use katana_core::{Library, SetlistKind};
 use katana_midi::{Cmd, Device, Event};
+use katana_midi::go::{AmpControl, CurrentPatch as GoPatch, Mode as GoMode};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -374,7 +375,8 @@ pub struct App {
     amp_model: Option<AmpModel>,
     go_revision: Option<u64>,
     go_request: u64,
-    go_gain_rows: Rc<VecModel<ParamRow>>,
+    go_mode: Option<GoMode>,
+    go_knobs: Rc<VecModel<ParamRow>>,
 
     nav_sel: String,
     query: String,
@@ -566,14 +568,8 @@ impl App {
         ui.set_tones(ModelRc::from(rows.clone()));
         let pedals = Rc::new(VecModel::default());
         ui.set_pedals(ModelRc::from(pedals.clone()));
-        let go_gain_rows = Rc::new(VecModel::from(vec![ParamRow {
-            name: s("Gain"),
-            min: 0,
-            max: 100,
-            span: 1,
-            ..Default::default()
-        }]));
-        ui.set_go_gain_rows(ModelRc::from(go_gain_rows.clone()));
+        let go_knobs = Rc::new(VecModel::default());
+        ui.set_go_knobs(ModelRc::from(go_knobs.clone()));
         let audio_cfg = load_audio_cfg(lib.root());
         ui.set_audio_buffer(audio_cfg.buffer as i32);
         ui.set_audio_rate(audio_cfg.rate as i32);
@@ -590,7 +586,8 @@ impl App {
             amp_model: None,
             go_revision: None,
             go_request: 0,
-            go_gain_rows,
+            go_mode: None,
+            go_knobs,
             nav_sel: "all".into(),
             query: String::new(),
             visible: vec![],
@@ -2841,32 +2838,80 @@ impl App {
         }
     }
 
-    fn show_go_patch(&self, patch: katana_midi::go::CurrentPatch, initial: bool) {
+    fn show_go_patch(&self, patch: &GoPatch, initial: bool) {
         let ui = self.ui();
         ui.set_go_name(s(if patch.name.is_empty() { "Unnamed patch" } else { &patch.name }));
-        self.show_go_gain(patch.gain, initial);
+        self.show_go_type(patch.value(AmpControl::Type));
+        if let Some(mode) = self.go_mode {
+            for (row, &control) in mode.knobs().iter().enumerate() {
+                self.show_go_knob(row, patch.value(control), initial);
+            }
+        }
     }
 
-    fn show_go_gain(&self, gain: u8, initial: bool) {
-        let mut row = self.go_gain_rows.row_data(0).expect("GO gain row");
-        row.value = gain.into();
-        row.display = s(gain.to_string());
+    fn set_go_mode(&mut self, mode: Option<GoMode>) {
+        if self.go_mode == mode { return; }
+        self.go_mode = mode;
+        let types = mode.map_or(&[][..], GoMode::amp_types);
+        self.ui().set_go_type_options(ModelRc::new(VecModel::from(
+            types.iter().map(|(_, name)| s(name)).collect::<Vec<_>>(),
+        )));
+        let knobs = mode.map_or(&[][..], GoMode::knobs);
+        self.go_knobs.set_vec(knobs.iter().enumerate().map(|(i, &control)| ParamRow {
+            name: s(control.label()),
+            min: 0,
+            max: 100,
+            col: i as f32,
+            span: 1,
+            ..Default::default()
+        }).collect::<Vec<_>>());
+    }
+
+    fn show_go_type(&self, value: u8) {
+        let ui = self.ui();
+        let index = self.go_mode.and_then(|mode| mode.amp_types().iter().position(|(code, _)| *code == value));
+        let label = GoMode::from_amp_type(value)
+            .and_then(|mode| mode.amp_types().iter().find(|(code, _)| *code == value))
+            .map_or_else(|| format!("Type {value}"), |(_, name)| name.to_string());
+        ui.set_go_amp_type(s(label));
+        ui.set_go_type_index(index.map_or(-1, |i| i as i32));
+    }
+
+    fn show_go_knob(&self, index: usize, value: u8, initial: bool) {
+        let mut row = self.go_knobs.row_data(index).expect("GO amp row");
+        row.value = value.into();
+        row.display = s(value.to_string());
         if initial {
             row.saved = row.value;
             row.init = row.value;
         }
-        self.go_gain_rows.set_row_data(0, row);
+        row.max = row.value.max(row.init).max(100);
+        self.go_knobs.set_row_data(index, row);
     }
 
-    fn edit_go_gain(&mut self, value: i32) {
-        let Some(revision) = self.go_revision.filter(|_| self.hw) else { return };
-        let gain = value.clamp(0, 100) as u8;
-        if self.go_gain_rows.row_data(0).is_some_and(|row| row.value == gain as i32) {
-            return;
+    fn edit_go_knob(&mut self, index: usize, value: i32) {
+        let Some(control) = self.go_mode.and_then(|mode| mode.knobs().get(index)).copied() else { return };
+        let Some(row) = self.go_knobs.row_data(index) else { return };
+        let value = value.clamp(0, row.max);
+        if row.value != value && self.send_go_edit(control, value as u8) {
+            self.show_go_knob(index, value as u8, false);
         }
+    }
+
+    fn edit_go_type(&mut self, index: usize) {
+        if index as i32 == self.ui().get_go_type_index() { return; }
+        let Some(&(value, _)) = self.go_mode.and_then(|mode| mode.amp_types().get(index)) else { return };
+        if self.send_go_edit(AmpControl::Type, value) {
+            self.show_go_type(value);
+        }
+    }
+
+    fn send_go_edit(&mut self, control: AmpControl, value: u8) -> bool {
+        let Some(revision) = self.go_revision.filter(|_| self.hw) else { return false };
+        if !self.go_mode.is_some_and(|mode| mode.accepts(control, value)) { return false; }
         self.go_request += 1;
-        self.show_go_gain(gain, false);
-        self.dev.send(Cmd::SetGoGain { revision, request: self.go_request, gain });
+        self.dev.send(Cmd::SetGoAmp { revision, request: self.go_request, control, value });
+        true
     }
 
     fn on_device(&mut self, e: Event) {
@@ -2907,19 +2952,19 @@ impl App {
                 self.ui().set_go_loading(true);
                 self.ui().set_go_ready(false);
             }
-            Event::GoPatch { revision, patch } => {
+            Event::GoPatch { revision, patch, mode } => {
                 self.go_revision = Some(revision);
-                self.show_go_patch(patch, true);
+                self.set_go_mode(mode);
+                self.show_go_patch(&patch, true);
                 self.ui().set_go_loading(false);
                 self.ui().set_go_ready(true);
             }
-            Event::GoGain { revision, request, patch } => {
+            Event::GoAmpEdited { revision, request, control, requested, patch } => {
                 if self.go_revision == Some(revision) && self.go_request == request {
-                    let target = self.go_gain_rows.row_data(0).map(|row| row.value);
-                    let actual = patch.gain;
-                    self.show_go_patch(patch, false);
-                    if target != Some(actual.into()) {
-                        self.toast(format!("KATANA:GO reports gain {actual}"), true);
+                    let actual = patch.value(control);
+                    self.show_go_patch(&patch, false);
+                    if actual != requested {
+                        self.toast(format!("KATANA:GO reports {} at {actual}", control.label()), true);
                     }
                 }
             }
@@ -3404,7 +3449,8 @@ fn bind(ui: &MainWindow) {
             a.dev.send(Cmd::ReadTemp);
         }
     }));
-    ui.on_go_gain_changed(|value| with_app(|a| a.edit_go_gain(value)));
+    ui.on_go_knob_changed(|index, value| with_app(|a| a.edit_go_knob(index as usize, value)));
+    ui.on_go_type_changed(|index| with_app(|a| a.edit_go_type(index as usize)));
     ui.on_search(|q| with_app(|a| {
         a.query = q.to_string();
         a.refresh_list();

@@ -211,8 +211,10 @@ haze go gain 35                         # set the active patch's gain (0–100) 
 ```
 
 **KATANA:GO USB preview.** Connect the GO over USB, select **AMP** in the top bar, then open **PLAY**.
-The screen shows the current patch. Click the **Amp** block to adjust **Gain** while playing.
-**Refresh patch** reads the current name and gain from the GO again. Gain edits are temporary.
+The screen shows the current patch, and the **Amp** block shows its current amp type.
+Click it to change the type or turn **Gain**, **Volume**, **Bass**, **Middle**, and **Treble** while playing.
+Bass mode has separate **Low Mid** and **High Mid** controls.
+**Refresh patch** reads the active settings back from the GO. Edits are temporary.
 The GO preview reads and edits its active patch. Preset slots and the full pedalboard are available for MkII and Gen 3.
 The two GO commands above operate on the same live edit buffer.
 For a smaller build of the same GO commands, run `cargo build --release --locked -p katana-midi --bin haze-go`
