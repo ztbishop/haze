@@ -210,8 +210,11 @@ haze go                                 # KATANA:GO on USB: read current patch a
 haze go gain 35                         # set the active patch's gain (0–100) and verify by reading it back
 ```
 
-**KATANA:GO USB preview.** These two commands operate on the live edit buffer.
-Gain changes are temporary. The desktop pedalboard and preset librarian still target the MkII and Gen 3.
+**KATANA:GO USB preview.** Connect the GO over USB, select **AMP** in the top bar, then open **PLAY**.
+The screen shows the current patch. Click the **Amp** block to adjust **Gain** while playing.
+**Refresh patch** reads the current name and gain from the GO again. Gain edits are temporary.
+The GO preview reads and edits its active patch. Preset slots and the full pedalboard are available for MkII and Gen 3.
+The two GO commands above operate on the same live edit buffer.
 For a smaller build of the same GO commands, run `cargo build --release --locked -p katana-midi --bin haze-go`
 and use `haze-go` or `haze-go gain 35`. The USB messages and patch layout follow the
 [GO edition of FXFloorBoard](https://sourceforge.net/projects/fxfloorboard/files/KatanaFxFloorBoard/Katana%20FxFloorBoard%20for%20GO%20Desktop/).

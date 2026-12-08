@@ -335,6 +335,32 @@ fn ui_flows() {
     assert_eq!(norm(&ui), n1, "Esc releases the knob");
     ui.invoke_revert();
 
+    // The GO edit buffer is independent of the PC tone and ignores stale verification.
+    use crate::app::test_device_event;
+    use katana_midi::{go::CurrentPatch, Event};
+    let go_patch = |gain| CurrentPatch { name: "NATURAL DRIVE".into(), gain };
+    ui.invoke_mode_picked(true);
+    test_device_event(Event::GoConnected);
+    assert!(ui.get_go_loading() && !ui.get_go_ready());
+    test_device_event(Event::GoPatch { revision: 1, patch: go_patch(30) });
+    assert_eq!(ui.get_go_name(), "NATURAL DRIVE");
+    let gain = || ui.get_go_gain_rows().row_data(0).unwrap().value;
+    assert_eq!(gain(), 30);
+    ui.invoke_go_gain_changed(31);
+    ui.invoke_go_gain_changed(35);
+    test_device_event(Event::GoGain { revision: 1, request: 1, patch: go_patch(31) });
+    assert_eq!(gain(), 35);
+    test_device_event(Event::GoGain { revision: 1, request: 2, patch: go_patch(34) });
+    assert_eq!(gain(), 34);
+    test_device_event(Event::GoLoading);
+    ui.invoke_go_gain_changed(99);
+    assert_eq!(gain(), 34);
+    test_device_event(Event::GoPatch { revision: 2, patch: go_patch(20) });
+    test_device_event(Event::GoGain { revision: 1, request: 2, patch: go_patch(34) });
+    assert_eq!(gain(), 20);
+    test_device_event(Event::Disconnected("USB disconnected".into()));
+    assert!(!ui.get_go_ready() && !ui.get_go_connected());
+
     drop(ui);
     let _ = std::fs::remove_dir_all(&root);
 }

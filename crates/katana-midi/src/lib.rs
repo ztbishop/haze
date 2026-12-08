@@ -1,4 +1,4 @@
-//! KATANA device actor (MkII and Gen 3: the Identity Reply picks the model).
+//! KATANA device actor. The Identity Reply picks the protocol.
 //!
 //! One thread owns the MIDI ports (ALSA on Linux, WinMM on Windows). The UI sends [`Cmd`]s, the actor emits [`Event`]s through
 //! a callback. Incoming MIDI arrives on the same channel as commands, so the thread sleeps
@@ -29,6 +29,7 @@ pub enum Cmd {
     ReadSlot(u8),
     ReadAllSlots,
     ReadTemp,
+    SetGoGain { revision: u64, request: u64, gain: u8 },
     SelectSlot(u8),
     /// A MIDI device node appeared or vanished (from the hotplug watcher).
     Hotplug,
@@ -39,6 +40,10 @@ pub enum Cmd {
 pub enum Event {
     /// `identity`: the amp's Identity Reply, kept for bug reports (MkII vs Mk1 vs firmware).
     Connected { port: String, identity: Identity, model: Model },
+    GoConnected,
+    GoLoading,
+    GoPatch { revision: u64, patch: go::CurrentPatch },
+    GoGain { revision: u64, request: u64, patch: go::CurrentPatch },
     Disconnected(String),
     SlotNames(Vec<String>),
     CurrentSlot(u8),
@@ -69,7 +74,10 @@ impl Device {
         watch_hotplug(tx.clone());
         thread::Builder::new()
             .name("katana-midi".into())
-            .spawn(move || Actor { rx, tx: tx2, emit: Box::new(emit), conn: None, pending: VecDeque::new(), quiet: Quiet::default() }.run())
+            .spawn(move || Actor {
+                rx, tx: tx2, emit: Box::new(emit), conn: None, pending: VecDeque::new(),
+                quiet: Quiet::default(), go_revision: 0, go_ready: false,
+            }.run())
             .expect("spawn midi thread");
         Device { tx }
     }
@@ -83,7 +91,8 @@ struct Conn {
     out: MidiOutputConnection,
     _inp: MidiInputConnection<()>,
     dev: u8,
-    model: Model,
+    /// GO uses its own edit-buffer protocol.
+    model: Option<Model>,
 }
 
 /// A short window after we load a preset into the amp. In editor mode the amp reports what the
@@ -123,6 +132,8 @@ struct Actor {
     conn: Option<Conn>,
     pending: VecDeque<Cmd>,
     quiet: Quiet,
+    go_revision: u64,
+    go_ready: bool,
 }
 
 const EXPORT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -147,9 +158,7 @@ impl Actor {
             match msg {
                 Msg::Midi(m) => self.on_unsolicited(&m),
                 Msg::Cmd(Cmd::Shutdown) => {
-                    if self.conn.is_some() {
-                        let _ = self.dt1(sysex::EDITOR_COMMUNICATION_MODE, &[0]);
-                    }
+                    self.close();
                     return;
                 }
                 Msg::Cmd(c) => {
@@ -162,8 +171,27 @@ impl Actor {
     }
 
     fn handle(&mut self, c: Cmd) -> Result<(), String> {
+        if matches!(c, Cmd::SetGoGain { .. }) && !self.is_go() {
+            return Ok(()); // a queued move from a GO that disconnected
+        }
         if !matches!(c, Cmd::Connect | Cmd::Hotplug) && self.conn.is_none() {
             return Err("Amp not connected".into());
+        }
+        if self.is_go() {
+            return match c {
+                Cmd::ReadTemp => self.refresh_go(),
+                Cmd::SetGoGain { revision, request, gain } => self.set_go_gain(revision, request, gain),
+                Cmd::Connect => self.connect(false),
+                Cmd::Hotplug => {
+                    if self.raw_send(go::ID_REQUEST).is_ok()
+                        && self.wait_midi(Duration::from_millis(400), go::identity).is_some()
+                    {
+                        return Ok(());
+                    }
+                    self.connect(false)
+                }
+                _ => Err("This KATANA:GO preview supports live gain editing".into()),
+            };
         }
         match c {
             Cmd::Connect => self.connect(false),
@@ -261,7 +289,7 @@ impl Actor {
                 self.queue_read_temp();
                 Ok(())
             }
-            Cmd::Shutdown => Ok(()),
+            Cmd::Shutdown | Cmd::SetGoGain { .. } => Ok(()),
         }
     }
 
@@ -270,7 +298,22 @@ impl Actor {
     }
 
     fn model(&self) -> Model {
-        self.conn.as_ref().map(|c| c.model).unwrap_or_default()
+        self.conn.as_ref().and_then(|c| c.model).unwrap_or_default()
+    }
+
+    fn is_go(&self) -> bool {
+        self.conn.as_ref().is_some_and(|c| c.model.is_none())
+    }
+
+    fn close(&mut self) {
+        if let Some(mut conn) = self.conn.take() {
+            let message = match conn.model {
+                Some(model) => model.dt1(conn.dev, sysex::EDITOR_COMMUNICATION_MODE, &[0]),
+                None => go::editor_mode(conn.dev, false),
+            };
+            let _ = conn.out.send(&message);
+        }
+        self.go_ready = false;
     }
 
     /// A patch only loads into the model it was made for: the address maps differ.
@@ -385,9 +428,70 @@ impl Actor {
         Ok(())
     }
 
+    fn invalidate_go_patch(&mut self) {
+        self.go_revision += 1;
+        if std::mem::replace(&mut self.go_ready, false) {
+            (self.emit)(Event::GoLoading);
+        }
+    }
+
+    fn read_go_patch(&mut self) -> Result<go::CurrentPatch, String> {
+        let dev = self.dev();
+        self.raw_send(&go::request_patch(dev))?;
+        let mut reply = go::PatchReply::default();
+        self.wait_midi(Duration::from_secs(4), |m| {
+            go::parse_dt1(dev, m).and_then(|packet| reply.push(packet))
+        }).ok_or("No complete reply from the KATANA:GO")?
+    }
+
+    fn refresh_go(&mut self) -> Result<(), String> {
+        self.invalidate_go_patch();
+        let revision = self.go_revision;
+        let patch = self.read_go_patch()?;
+        if revision == self.go_revision {
+            self.go_ready = true;
+            (self.emit)(Event::GoPatch { revision, patch });
+        }
+        Ok(())
+    }
+
+    fn set_go_gain(&mut self, revision: u64, mut request: u64, mut gain: u8) -> Result<(), String> {
+        // Keep the latest move before the next non-gain command; writes never overtake a refresh.
+        loop {
+            let next = self.pending.pop_front().map(Msg::Cmd).or_else(|| self.rx.try_recv().ok());
+            match next {
+                Some(Msg::Cmd(Cmd::SetGoGain { revision: r, request: n, gain: v })) if r == revision => {
+                    request = n;
+                    gain = v;
+                }
+                Some(Msg::Midi(m)) => {
+                    self.on_unsolicited(&m);
+                    if !self.go_ready { return Ok(()); }
+                }
+                Some(Msg::Cmd(other)) => { self.pending.push_front(other); break; }
+                None => break,
+            }
+        }
+        if !self.go_ready || revision != self.go_revision || gain > 100 {
+            return Ok(());
+        }
+        self.raw_send(&go::set_gain(self.dev(), gain))?;
+        let patch = match self.read_go_patch() {
+            Ok(patch) => patch,
+            Err(e) => {
+                self.invalidate_go_patch();
+                return Err(e);
+            }
+        };
+        if revision == self.go_revision {
+            (self.emit)(Event::GoGain { revision, request, patch });
+        }
+        Ok(())
+    }
+
     /// `quiet`: do not report "not found" (hotplug of an unrelated device).
     fn connect(&mut self, quiet: bool) -> Result<(), String> {
-        self.conn = None;
+        self.close();
         let mut inp = MidiInput::new("katana-studio").map_err(|e| e.to_string())?;
         inp.ignore(Ignore::None);
         let out = MidiOutput::new("katana-studio").map_err(|e| e.to_string())?;
@@ -408,13 +512,18 @@ impl Actor {
             }, ())
             .map_err(|e| e.to_string())?;
         let out = out.connect(&op, "katana-studio-out").map_err(|e| e.to_string())?;
-        self.conn = Some(Conn { out, _inp, dev: 0x10, model: Model::Mk2 });
-        self.raw_send(&sysex::IDENTITY_REQUEST)?;
-        let katana = |m: &[u8]| sysex::parse_identity_full(m).and_then(|i| Some((i, Model::from_identity(&i)?)));
+        self.conn = Some(Conn { out, _inp, dev: 0x10, model: Some(Model::Mk2) });
+        let go_port = port_name.to_ascii_uppercase().contains("GO");
+        let request = if go_port { go::ID_REQUEST } else { &sysex::IDENTITY_REQUEST };
+        self.raw_send(request)?;
+        let katana = |m: &[u8]| {
+            if let Some(id) = go::identity(m) { return Some((id, None)); }
+            sysex::parse_identity_full(m).and_then(|i| Some((i, Some(Model::from_identity(&i)?))))
+        };
         let Some((id, model)) = self.wait_midi(Duration::from_millis(1500), katana) else {
             self.conn = None;
             (self.emit)(Event::Disconnected(
-                "The amp did not identify as a MkII or Gen 3. For KATANA:GO use `haze go`. For other models use `haze sysex-dump`.".into(),
+                "The amp did not identify as a MkII, Gen 3, or KATANA:GO. Close other MIDI editors and try Connect.".into(),
             ));
             return Ok(());
         };
@@ -422,6 +531,13 @@ impl Actor {
             c.dev = id.dev;
             c.model = model;
         }
+        let Some(model) = model else {
+            (self.emit)(Event::GoConnected);
+            self.raw_send(&go::editor_mode(id.dev, true))?;
+            thread::sleep(Duration::from_millis(150));
+            self.queue_read_temp();
+            return Ok(());
+        };
         // Editor mode: the amp reports knob turns and channel changes as DT1.
         self.dt1(sysex::EDITOR_COMMUNICATION_MODE, &[1])?;
         (self.emit)(Event::Connected { port: port_name, identity: id, model });
@@ -439,6 +555,13 @@ impl Actor {
     }
 
     fn on_unsolicited(&mut self, m: &[u8]) {
+        if self.is_go() {
+            if go::reports_patch_change(self.dev(), m) {
+                self.invalidate_go_patch();
+                self.queue_read_temp();
+            }
+            return;
+        }
         let model = self.model();
         let Some(d) = model.parse_dt1(m) else { return };
         let temp = model.temp_patch();

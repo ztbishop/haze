@@ -372,6 +372,9 @@ pub struct App {
     mk2: Panel,
     /// Model of the connected amp.
     amp_model: Option<AmpModel>,
+    go_revision: Option<u64>,
+    go_request: u64,
+    go_gain_rows: Rc<VecModel<ParamRow>>,
 
     nav_sel: String,
     query: String,
@@ -563,6 +566,14 @@ impl App {
         ui.set_tones(ModelRc::from(rows.clone()));
         let pedals = Rc::new(VecModel::default());
         ui.set_pedals(ModelRc::from(pedals.clone()));
+        let go_gain_rows = Rc::new(VecModel::from(vec![ParamRow {
+            name: s("Gain"),
+            min: 0,
+            max: 100,
+            span: 1,
+            ..Default::default()
+        }]));
+        ui.set_go_gain_rows(ModelRc::from(go_gain_rows.clone()));
         let audio_cfg = load_audio_cfg(lib.root());
         ui.set_audio_buffer(audio_cfg.buffer as i32);
         ui.set_audio_rate(audio_cfg.rate as i32);
@@ -577,6 +588,9 @@ impl App {
             panel: Panel::new(),
             mk2: Panel::new(),
             amp_model: None,
+            go_revision: None,
+            go_request: 0,
+            go_gain_rows,
             nav_sel: "all".into(),
             query: String::new(),
             visible: vec![],
@@ -2827,6 +2841,34 @@ impl App {
         }
     }
 
+    fn show_go_patch(&self, patch: katana_midi::go::CurrentPatch, initial: bool) {
+        let ui = self.ui();
+        ui.set_go_name(s(if patch.name.is_empty() { "Unnamed patch" } else { &patch.name }));
+        self.show_go_gain(patch.gain, initial);
+    }
+
+    fn show_go_gain(&self, gain: u8, initial: bool) {
+        let mut row = self.go_gain_rows.row_data(0).expect("GO gain row");
+        row.value = gain.into();
+        row.display = s(gain.to_string());
+        if initial {
+            row.saved = row.value;
+            row.init = row.value;
+        }
+        self.go_gain_rows.set_row_data(0, row);
+    }
+
+    fn edit_go_gain(&mut self, value: i32) {
+        let Some(revision) = self.go_revision.filter(|_| self.hw) else { return };
+        let gain = value.clamp(0, 100) as u8;
+        if self.go_gain_rows.row_data(0).is_some_and(|row| row.value == gain as i32) {
+            return;
+        }
+        self.go_request += 1;
+        self.show_go_gain(gain, false);
+        self.dev.send(Cmd::SetGoGain { revision, request: self.go_request, gain });
+    }
+
     fn on_device(&mut self, e: Event) {
         match e {
             Event::Connected { port, identity, model } => {
@@ -2835,15 +2877,60 @@ impl App {
                 self.connected = true;
                 self.amp_model = Some(model);
                 let ui = self.ui();
+                self.go_revision = None;
+                ui.set_go_present(false);
+                ui.set_go_connected(false);
+                ui.set_go_loading(false);
+                ui.set_go_ready(false);
                 ui.set_connected(true);
                 ui.set_conn_text(s("Online"));
                 ui.set_amp_label(s(model.label()));
                 self.toast(format!("Connected to {}", model.label()), false);
             }
+            Event::GoConnected => {
+                self.connected = false;
+                self.amp_model = None;
+                self.cur_slot = 255;
+                self.go_revision = None;
+                let ui = self.ui();
+                ui.set_connected(false);
+                ui.set_ed_live(false);
+                ui.set_go_present(true);
+                ui.set_go_connected(true);
+                ui.set_go_loading(true);
+                ui.set_go_ready(false);
+                ui.set_conn_text(s("Online"));
+                self.refresh_slots();
+            }
+            Event::GoLoading => {
+                self.go_revision = None;
+                self.ui().set_go_loading(true);
+                self.ui().set_go_ready(false);
+            }
+            Event::GoPatch { revision, patch } => {
+                self.go_revision = Some(revision);
+                self.show_go_patch(patch, true);
+                self.ui().set_go_loading(false);
+                self.ui().set_go_ready(true);
+            }
+            Event::GoGain { revision, request, patch } => {
+                if self.go_revision == Some(revision) && self.go_request == request {
+                    let target = self.go_gain_rows.row_data(0).map(|row| row.value);
+                    let actual = patch.gain;
+                    self.show_go_patch(patch, false);
+                    if target != Some(actual.into()) {
+                        self.toast(format!("KATANA:GO reports gain {actual}"), true);
+                    }
+                }
+            }
             Event::Disconnected(why) => {
                 self.connected = false;
                 self.cur_slot = 255;
                 let ui = self.ui();
+                self.go_revision = None;
+                ui.set_go_connected(false);
+                ui.set_go_loading(false);
+                ui.set_go_ready(false);
                 ui.set_connected(false);
                 ui.set_conn_text(s("Offline"));
                 self.busy("", -1.0);
@@ -2944,6 +3031,7 @@ impl App {
                 }
             }
             Event::Error(err) => {
+                self.ui().set_go_loading(false);
                 self.busy("", -1.0);
                 self.pending_write = None;
                 self.toast(err, true);
@@ -3305,7 +3393,18 @@ fn with_app(f: impl FnOnce(&mut App)) {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn test_device_event(e: Event) {
+    with_app(|a| a.on_device(e));
+}
+
 fn bind(ui: &MainWindow) {
+    ui.on_go_refresh(|| with_app(|a| {
+        if a.hw && a.ui().get_go_connected() {
+            a.dev.send(Cmd::ReadTemp);
+        }
+    }));
+    ui.on_go_gain_changed(|value| with_app(|a| a.edit_go_gain(value)));
     ui.on_search(|q| with_app(|a| {
         a.query = q.to_string();
         a.refresh_list();

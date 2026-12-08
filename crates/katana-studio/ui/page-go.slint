@@ -1,0 +1,79 @@
+import { T } from "theme.slint";
+import { PedalView } from "rig.slint";
+import { Inspector, ParamRow } from "inspector.slint";
+import { Btn } from "widgets.slint";
+
+export component GoPage inherits VerticalLayout {
+    in property <bool> connected;
+    in property <bool> loading;
+    in property <bool> ready;
+    in property <string> patch-name;
+    in property <[ParamRow]> gain-rows;
+    callback refresh();
+    callback gain-changed(int);
+    property <bool> amp-open;
+
+    vertical-stretch: 1;
+    padding: 16px;
+    spacing: 16px;
+
+    HorizontalLayout {
+        spacing: 16px;
+        VerticalLayout {
+            spacing: 4px;
+            Text {
+                text: "KATANA:GO  ·  CURRENT PATCH";
+                color: T.text-2;
+                font-size: 12px;
+            }
+            Text {
+                text: !root.connected ? "Connect your GO over USB"
+                    : root.loading ? "Reading patch…"
+                    : root.ready ? root.patch-name : "Patch unavailable";
+                color: T.text;
+                font-family: T.display;
+                font-size: 28px;
+                font-weight: 700;
+                overflow: elide;
+            }
+        }
+        if root.connected && !root.loading: Btn {
+            text: "Refresh patch";
+            clicked => { root.refresh(); }
+        }
+        Rectangle { horizontal-stretch: 1; }
+    }
+
+    if root.ready: HorizontalLayout {
+        padding-left: 6px;
+        spacing: 24px;
+        height: 172px;
+        PedalView {
+            width: 112px;
+            p: { title: "AMP", type-name: "KATANA:GO", is-amp: true, on: true, hue: #574638, ink: #f2e7d9 };
+            selected: root.amp-open;
+            clicked => { root.amp-open = true; }
+        }
+        Text {
+            horizontal-stretch: 1;
+            vertical-alignment: center;
+            color: T.text-2;
+            text: root.amp-open ? "Gain changes apply immediately to the active patch." : "Click Amp to edit gain.";
+            wrap: word-wrap;
+        }
+    }
+
+    if root.ready && root.amp-open: Inspector {
+        vertical-stretch: 1;
+        min-height: 240px;
+        title: "Amp";
+        hue: #574638;
+        ink: #f2e7d9;
+        kind: 5;
+        params: root.gain-rows;
+        params-h: 92;
+        cols: 1;
+        param(i, v) => { root.gain-changed(v); }
+    }
+    if !root.ready || !root.amp-open: Rectangle { vertical-stretch: 1; }
+}

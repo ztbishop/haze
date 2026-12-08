@@ -11,6 +11,7 @@ import { Label, Btn, Led, Toggle, Icon, Icons } from "widgets.slint";
 import { PedalView, Pedal, PedalKnob } from "rig.slint";
 import { SignalChain } from "signal-chain.slint";
 import { RigHeader } from "rig-header.slint";
+import { GoPage } from "page-go.slint";
 import { ToneRow, NavItem, Essential, TemplateRow, BlockChip } from "library.slint";
 import { Inspector, ParamRow } from "inspector.slint";
 import { PracticeDrawer } from "practice.slint";
@@ -172,6 +173,15 @@ export component MainWindow inherits Window {
     in property <bool> connected;
     in property <string> conn-text: "Offline";
     in property <string> amp-label: "KATANA MkII";
+    in property <bool> go-present;
+    in property <bool> go-connected;
+    in property <bool> go-loading;
+    in property <bool> go-ready;
+    in property <string> go-name;
+    in property <[ParamRow]> go-gain-rows;
+    property <bool> go-active: go-present && hw-mode;
+    callback go-refresh();
+    callback go-gain-changed(int);
     in property <[Slot]> slots;
     in property <string> busy-text;
     in property <float> busy-progress: -1;
@@ -414,14 +424,14 @@ export component MainWindow inherits Window {
             area: root.area;
             compact: root.bar-compact;
             library-count: nav.length > 1 ? nav[1].count : "";
-            has-selection: has-selection;
-            ed-name: ed-name;
-            ed-dirty: ed-dirty;
-            ed-live: ed-live;
+            has-selection: go-active ? go-ready : has-selection;
+            ed-name: go-active ? go-name : ed-name;
+            ed-dirty: !go-active && ed-dirty;
+            ed-live: go-active ? go-ready : ed-live;
             hw-mode: hw-mode;
-            connected: connected;
+            connected: go-active ? go-connected : connected;
             conn-text: conn-text;
-            amp-label: amp-label;
+            amp-label: go-active ? "KATANA:GO" : amp-label;
             busy-text: busy-text;
             busy-progress: busy-progress;
             audio-running: audio-running;
@@ -463,7 +473,16 @@ export component MainWindow inherits Window {
             horizontal-stretch: 1;
             spacing: 0px;
             // ============================================= page: Rig
-            if page == 0: VerticalLayout {
+            if page == 0 && go-active: GoPage {
+                connected: go-connected;
+                loading: go-loading;
+                ready: go-ready;
+                patch-name: go-name;
+                gain-rows: go-gain-rows;
+                refresh => { root.go-refresh(); }
+                gain-changed(value) => { root.go-gain-changed(value); }
+            }
+            if page == 0 && !go-active: VerticalLayout {
             vertical-stretch: 1;
             // ============================================= stage: tone header + signal chain
             stage := Rectangle {
@@ -841,7 +860,7 @@ export component MainWindow inherits Window {
         height: 0;
         init => { self.focus(); }
         key-pressed(e) => {
-            if e.modifiers.control && (e.text == "k" || e.text == "K") {
+            if !(go-active && page == 0) && e.modifiers.control && (e.text == "k" || e.text == "K") {
                 show-picker = true;
                 return accept;
             }
@@ -849,6 +868,7 @@ export component MainWindow inherits Window {
                 open-area(e.text == "1" ? 0 : e.text == "2" ? 1 : 2);
                 return accept;
             }
+            if go-active && page == 0 { return reject; }
             if e.modifiers.control && (e.text == "s" || e.text == "S") {
                 if ed-dirty { save(); }
                 return accept;
