@@ -418,11 +418,26 @@ fn ui_flows() {
     assert!(ui.get_go_params_h() > 92.0, "long parameter lists wrap");
     assert_eq!(ui.get_go_pedals().row_data(fx_index as usize).unwrap().type_name, "Harmonist");
     ui.invoke_go_block_picked(0);
-    test_device_event(Event::GoPatch { revision: 4, patch: go_patch(21, 56, 5), mode: Some(Mode::Bass) });
+    let mut bass_patch = go_patch(21, 56, 7);
+    assert!(bass_patch.apply(Mode::Bass, Control::Fx(Effect::Mod, EffectField::Type), 32));
+    assert!(bass_patch.apply(Mode::Bass, Control::Fx(Effect::Fx, EffectField::Type), 14));
+    let eq_band = Effect::Fx.parameter_field(Mode::Bass, 14, 3);
+    assert!(bass_patch.apply(Mode::Bass, Control::Fx(Effect::Fx, eq_band), -8));
+    test_device_event(Event::GoPatch { revision: 4, patch: bass_patch, mode: Some(Mode::Bass) });
     ui.invoke_go_type_request();
     assert_eq!(ui.get_popup_options().row_count(), 3);
     assert_eq!(ui.get_popup_options().row_data(0).unwrap().value, 5);
     assert_eq!(ui.get_go_knobs().row_data(3).unwrap().name, "Low Mid");
+    assert_eq!(ui.get_go_pedals().row_data(mod_index as usize).unwrap().type_name, "Bass T. Wah");
+    assert_eq!(ui.get_go_pedals().row_data(fx_index as usize).unwrap().type_name, "Graphic EQ");
+    ui.invoke_go_block_picked(mod_index);
+    assert_eq!(go_row(2).name, "Sensitivity");
+    ui.invoke_go_type_request();
+    ui.invoke_popup_picked(33);
+    assert_eq!(ui.get_go_pedals().row_data(mod_index as usize).unwrap().type_name, "Bass Synth");
+    assert_eq!(go_row(1).name, "Cutoff Frequency");
+    ui.invoke_go_block_picked(fx_index);
+    assert_eq!(go_row(3).display, "-8 dB");
     test_device_event(Event::Disconnected("USB disconnected".into()));
     assert!(!ui.get_go_ready() && !ui.get_go_connected());
 

@@ -493,9 +493,10 @@ mod tests {
     fn modulation_catalog_uses_the_active_mode_and_fits_the_wire_blocks() {
         let mut patch = CurrentPatch::default();
         let effect = Effect::Mod;
-        assert!(effect.parameters(Mode::Bass, 5).is_empty());
+        assert!(effect.parameters(Mode::Bass, 10).is_empty());
         assert_eq!(effect.parameters(Mode::Guitar, 22)[0].name, "Voice");
-        assert_eq!(effect.parameters(Mode::Bass, 22)[0].name, "Sensitivity");
+        assert_eq!(effect.parameters(Mode::Bass, 22)[0].name, "Voice");
+        assert_eq!(effect.parameters(Mode::Bass, 28)[0].name, "Sensitivity");
         for mode in [Mode::Guitar, Mode::Bass] {
             for &(algorithm, _) in effect.types(mode) {
                 let parameters = effect.parameters(mode, algorithm);
@@ -511,6 +512,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn bass_modulation_uses_wire_codes_from_the_active_patch() {
+        let mode = Mode::Bass;
+        let mut patch = CurrentPatch::default();
+        patch.modulation[0].algorithm = 0x20; // Bass T. Wah on MODERN BASIC
+        patch.modulation[1].algorithm = 0x0e; // Graphic EQ
+        let type_label = |effect: Effect| {
+            let raw = effect.value(&patch, EffectField::Type) as u8;
+            effect.types(mode).iter().find(|(code, _)| *code == raw).unwrap().1
+        };
+        assert_eq!(type_label(Effect::Mod), "Bass T. Wah");
+        assert_eq!(type_label(Effect::Fx), "Graphic EQ");
+
+        let control = Control::Fx(Effect::Mod, Effect::Mod.parameter_field(mode, 0x20, 2));
+        assert_eq!(control.label(), "Sensitivity");
+        let message = set_control(0x10, mode, control, 51).unwrap();
+        let packet = parse_dt1(0x10, &message).unwrap();
+        assert_eq!(sysex::addr_bytes(packet.addr), [0x20, 1, 1, 0x68]);
+        assert_eq!(packet.data, [51]);
+
+        let message = set_control(0x10, mode, Control::Fx(Effect::Fx, EffectField::Type), 0x21).unwrap();
+        let packet = parse_dt1(0x10, &message).unwrap();
+        assert_eq!(sysex::addr_bytes(packet.addr), [0x20, 0, 0x70, 0]);
+        assert_eq!(packet.data, [0x21]); // Bass Synth
     }
 }
 
