@@ -374,7 +374,8 @@ fn ui_flows() {
     assert_eq!(gain(), 20);
     assert_eq!(ui.get_go_knobs().row_data(1).unwrap().value, 55);
     assert_eq!(ui.get_go_pedals().row_data(0).unwrap().type_name, "Brown");
-    ui.invoke_go_type_changed(2);
+    ui.invoke_go_type_request();
+    ui.invoke_popup_picked(2);
     assert_eq!(ui.get_go_pedals().row_data(0).unwrap().type_name, "Crunch");
 
     let mut patch = go_patch(20, 55, 4);
@@ -411,13 +412,16 @@ fn ui_flows() {
     assert_eq!(go_row(3).display, "3.5 ms");
     ui.invoke_go_knob_changed(3, 9);
     assert_eq!(go_row(3).display, "4.5 ms");
-    ui.invoke_go_type_changed(23);
+    ui.invoke_go_type_request();
+    ui.invoke_popup_picked(23);
     assert_eq!(go_row(1).name, "Voice 1 Harmony");
     assert!(ui.get_go_params_h() > 92.0, "long parameter lists wrap");
     assert_eq!(ui.get_go_pedals().row_data(fx_index as usize).unwrap().type_name, "Harmonist");
     ui.invoke_go_block_picked(0);
     test_device_event(Event::GoPatch { revision: 4, patch: go_patch(21, 56, 5), mode: Some(Mode::Bass) });
-    assert_eq!(ui.get_go_type_options().row_count(), 3);
+    ui.invoke_go_type_request();
+    assert_eq!(ui.get_popup_options().row_count(), 3);
+    assert_eq!(ui.get_popup_options().row_data(0).unwrap().value, 5);
     assert_eq!(ui.get_go_knobs().row_data(3).unwrap().name, "Low Mid");
     test_device_event(Event::Disconnected("USB disconnected".into()));
     assert!(!ui.get_go_ready() && !ui.get_go_connected());

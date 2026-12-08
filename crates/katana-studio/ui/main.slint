@@ -184,13 +184,11 @@ export component MainWindow inherits Window {
     in property <[Pedal]> go-pedals;
     in property <string> go-other-on;
     in property <int> go-selected: -1;
-    in property <[string]> go-type-options;
-    in property <int> go-type-index: -1;
     property <bool> go-active: go-present && hw-mode;
     callback go-refresh();
     callback go-knob-changed(int, int);
     callback go-enum-request(int);
-    callback go-type-changed(int);
+    callback go-type-request();
     callback go-block-picked(int);
     callback go-effect-toggled(int);
     in property <[Slot]> slots;
@@ -495,8 +493,6 @@ export component MainWindow inherits Window {
                 pedals: go-pedals;
                 other-on: go-other-on;
                 selected: go-selected;
-                type-options: go-type-options;
-                type-index: go-type-index;
                 refresh => { root.go-refresh(); }
                 knob-changed(i, value) => { root.go-knob-changed(i, value); }
                 enum-request(i, x, y) => {
@@ -505,7 +501,12 @@ export component MainWindow inherits Window {
                     opt-anchored = true;
                     root.go-enum-request(i);
                 }
-                type-changed(i) => { root.go-type-changed(i); }
+                type-request(x, y) => {
+                    opt-x = x;
+                    opt-y = y;
+                    opt-anchored = true;
+                    root.go-type-request();
+                }
                 block-picked(i) => { root.go-block-picked(i); }
                 effect-toggled(i) => { root.go-effect-toggled(i); }
             }

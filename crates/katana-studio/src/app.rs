@@ -24,7 +24,7 @@ thread_local! {
 
 enum Popup {
     Param(ParamRef),
-    GoParam { revision: u64, control: GoControl },
+    GoEdit { revision: u64, control: GoControl },
     /// TYPE of the block open in the inspector
     Type,
     /// audio device lists shown in the picker (value = index + 1, 0 = none / system)
@@ -2899,7 +2899,6 @@ impl App {
             self.go_editor = editor;
             self.configure_go_editor();
         }
-        ui.set_go_type_index(self.go_types().iter().position(|(code, _)| i16::from(*code) == value).map_or(-1, |i| i as i32));
         for index in 0..self.go_knobs.row_count() {
             if let Some(control) = self.go_knob_control(index) {
                 self.show_go_knob(index, control.value(patch), control, initial || rebuild);
@@ -2934,9 +2933,6 @@ impl App {
     }
 
     fn configure_go_editor(&self) {
-        self.ui().set_go_type_options(ModelRc::new(VecModel::from(
-            self.go_types().iter().map(|(_, name)| s(name)).collect::<Vec<_>>(),
-        )));
         let ranges = match (self.go_mode, self.go_effect()) {
             (Some(mode), Some(effect)) => {
                 let algorithm = effect.value(&self.go_patch, EffectField::Type) as u8;
@@ -3003,23 +2999,31 @@ impl App {
         self.send_go_edit(control, value.clamp(row.min, row.max) as i16);
     }
 
-    fn edit_go_type(&mut self, index: usize) {
-        if let Some(&(value, _)) = self.go_types().get(index) {
-            self.send_go_edit(self.go_type_control(), i16::from(value));
-        }
+    fn open_go_types(&mut self) {
+        let control = self.go_type_control();
+        let types = self.go_types().iter().map(|(value, label)| Opt {
+            value: i32::from(*value), label: s(label),
+        }).collect();
+        let title = self.go_effect().map_or_else(|| "Amp type".into(), |effect| format!("{} type", effect.label()));
+        self.open_go_picker(control, title, types);
     }
 
     fn open_go_options(&mut self, index: usize) {
-        let Some(revision) = self.go_revision.filter(|_| self.hw) else { return };
         let Some(control @ GoControl::Fx(effect, field)) = self.go_knob_control(index) else { return };
         let Some(ParamDef { name, labels, .. }) = effect.parameter(field) else { return };
-        if labels.is_empty() { return; }
-        let ui = self.ui();
-        self.popup = Some(Popup::GoParam { revision, control });
-        ui.set_popup_title(s(format!("{} · {name}", effect.label())));
-        ui.set_popup_options(ModelRc::new(VecModel::from(labels.iter().map(|(value, label)| Opt {
+        let options = labels.iter().map(|(value, label)| Opt {
             value: i32::from(*value), label: s(label),
-        }).collect::<Vec<_>>())));
+        }).collect();
+        self.open_go_picker(control, format!("{} · {name}", effect.label()), options);
+    }
+
+    fn open_go_picker(&mut self, control: GoControl, title: String, options: Vec<Opt>) {
+        let Some(revision) = self.go_revision.filter(|_| self.hw) else { return };
+        if options.is_empty() { return; }
+        let ui = self.ui();
+        self.popup = Some(Popup::GoEdit { revision, control });
+        ui.set_popup_title(s(title));
+        ui.set_popup_options(ModelRc::new(VecModel::from(options)));
         ui.invoke_open_popup();
     }
 
@@ -3578,7 +3582,7 @@ fn bind(ui: &MainWindow) {
     }));
     ui.on_go_knob_changed(|index, value| with_app(|a| a.edit_go_knob(index as usize, value)));
     ui.on_go_enum_request(|index| with_app(|a| a.open_go_options(index as usize)));
-    ui.on_go_type_changed(|index| with_app(|a| a.edit_go_type(index as usize)));
+    ui.on_go_type_request(|| with_app(|a| a.open_go_types()));
     ui.on_go_block_picked(|index| with_app(|a| {
         if index < 0 || index as usize >= a.go_pedals.row_count() { return; }
         a.ui().set_go_selected(index);
@@ -3745,7 +3749,7 @@ fn bind(ui: &MainWindow) {
                 a.refresh_editor();
                 a.after_edit();
             }
-            Some(Popup::GoParam { revision, control }) => {
+            Some(Popup::GoEdit { revision, control }) => {
                 if a.go_revision == Some(revision) {
                     a.send_go_edit(control, v as i16);
                 }

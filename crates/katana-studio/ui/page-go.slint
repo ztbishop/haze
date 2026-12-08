@@ -2,7 +2,6 @@ import { T } from "theme.slint";
 import { PedalView, Pedal } from "rig.slint";
 import { Inspector, ParamRow } from "inspector.slint";
 import { Btn } from "widgets.slint";
-import { ComboBox } from "std-widgets.slint";
 
 export component GoPage inherits VerticalLayout {
     in property <bool> connected;
@@ -15,12 +14,10 @@ export component GoPage inherits VerticalLayout {
     in property <[Pedal]> pedals;
     in property <string> other-on;
     in property <int> selected: -1;
-    in property <[string]> type-options;
-    in property <int> type-index: -1;
     callback refresh();
     callback knob-changed(int, int);
     callback enum-request(int, length, length);
-    callback type-changed(int);
+    callback type-request(length, length);
     callback block-picked(int);
     callback effect-toggled(int);
     property <bool> editor-open: selected >= 0 && selected < pedals.length;
@@ -98,12 +95,11 @@ export component GoPage inherits VerticalLayout {
                 vertical-alignment: center;
                 color: T.text;
             }
-            ComboBox {
+            Btn {
                 width: 180px;
-                enabled: root.ready && root.type-options.length > 0;
-                model: root.type-options;
-                current-index: root.type-index;
-                selected(value) => { root.type-changed(self.current-index); }
+                enabled: root.ready;
+                text: root.active.type-name + "  ▾";
+                clicked => { root.type-request(self.absolute-position.x, self.absolute-position.y + self.height); }
             }
             Rectangle { horizontal-stretch: 1; }
         }
