@@ -10,6 +10,8 @@ export component GoPage inherits VerticalLayout {
     in property <bool> ready;
     in property <string> patch-name;
     in property <[ParamRow]> knobs;
+    in property <float> cols: 1;
+    in property <float> params-h: 92;
     in property <[Pedal]> pedals;
     in property <string> other-on;
     in property <int> selected: -1;
@@ -17,6 +19,7 @@ export component GoPage inherits VerticalLayout {
     in property <int> type-index: -1;
     callback refresh();
     callback knob-changed(int, int);
+    callback enum-request(int, length, length);
     callback type-changed(int);
     callback block-picked(int);
     callback effect-toggled(int);
@@ -104,7 +107,7 @@ export component GoPage inherits VerticalLayout {
         Rectangle {
             vertical-stretch: 1;
             min-height: 200px;
-            Inspector {
+            insp := Inspector {
                 width: parent.width;
                 height: parent.height;
                 title: root.active.title;
@@ -114,9 +117,10 @@ export component GoPage inherits VerticalLayout {
                 has-sw: root.active.has-sw;
                 on: root.active.on;
                 params: root.knobs;
-                params-h: 92;
-                cols: Math.max(1, root.knobs.length);
+                params-h: root.params-h;
+                cols: root.cols;
                 param(i, v) => { root.knob-changed(i, v); }
+                enum-request(i) => { root.enum-request(i, insp.anchor-x, insp.anchor-y); }
                 toggle(v) => { root.effect-toggled(root.selected); }
             }
             if !root.ready: TouchArea { }

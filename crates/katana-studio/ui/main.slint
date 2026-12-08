@@ -179,6 +179,8 @@ export component MainWindow inherits Window {
     in property <bool> go-ready;
     in property <string> go-name;
     in property <[ParamRow]> go-knobs;
+    in property <float> go-cols: 1;
+    in property <float> go-params-h: 92;
     in property <[Pedal]> go-pedals;
     in property <string> go-other-on;
     in property <int> go-selected: -1;
@@ -187,6 +189,7 @@ export component MainWindow inherits Window {
     property <bool> go-active: go-present && hw-mode;
     callback go-refresh();
     callback go-knob-changed(int, int);
+    callback go-enum-request(int);
     callback go-type-changed(int);
     callback go-block-picked(int);
     callback go-effect-toggled(int);
@@ -487,6 +490,8 @@ export component MainWindow inherits Window {
                 ready: go-ready;
                 patch-name: go-name;
                 knobs: go-knobs;
+                cols: go-cols;
+                params-h: go-params-h;
                 pedals: go-pedals;
                 other-on: go-other-on;
                 selected: go-selected;
@@ -494,6 +499,12 @@ export component MainWindow inherits Window {
                 type-index: go-type-index;
                 refresh => { root.go-refresh(); }
                 knob-changed(i, value) => { root.go-knob-changed(i, value); }
+                enum-request(i, x, y) => {
+                    opt-x = x;
+                    opt-y = y;
+                    opt-anchored = true;
+                    root.go-enum-request(i);
+                }
                 type-changed(i) => { root.go-type-changed(i); }
                 block-picked(i) => { root.go-block-picked(i); }
                 effect-toggled(i) => { root.go-effect-toggled(i); }

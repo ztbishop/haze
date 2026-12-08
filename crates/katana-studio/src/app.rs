@@ -4,7 +4,7 @@ use crate::panel::{group_of, NodeDef, Panel, STATUS};
 use crate::history::History;
 use crate::{BlockChip, Essential, PedalKnob, TemplateRow, MainWindow, NavItem, Opt, ParamRow, Pedal, Slot, ToneRow, T};
 use katana_core::chain::{self, Node, Routing, PATTERN_NAMES};
-use katana_core::map::{amp_name, ParamRef, AMP_PANEL};
+use katana_core::map::{amp_name, ParamDef, ParamRef, AMP_PANEL};
 use katana_core::patch::{Led, Patch, GEN3_AMP_FAMILY};
 use katana_core::sysex::SLOT_LABELS;
 use katana_core::Model as AmpModel;
@@ -24,6 +24,7 @@ thread_local! {
 
 enum Popup {
     Param(ParamRef),
+    GoParam { revision: u64, control: GoControl },
     /// TYPE of the block open in the inspector
     Type,
     /// audio device lists shown in the picker (value = index + 1, 0 = none / system)
@@ -379,6 +380,7 @@ pub struct App {
     go_patch: GoPatch,
     go_pedals: Rc<VecModel<Pedal>>,
     go_knobs: Rc<VecModel<ParamRow>>,
+    go_editor: Option<(i32, GoMode, Option<u8>)>,
 
     nav_sel: String,
     query: String,
@@ -594,6 +596,7 @@ impl App {
             go_patch: GoPatch::default(),
             go_pedals,
             go_knobs,
+            go_editor: None,
             nav_sel: "all".into(),
             query: String::new(),
             visible: vec![],
@@ -2844,7 +2847,7 @@ impl App {
         }
     }
 
-    fn show_go_patch(&self, initial: bool) {
+    fn show_go_patch(&mut self, initial: bool) {
         let ui = self.ui();
         let patch = &self.go_patch;
         ui.set_go_name(s(if patch.name.is_empty() { "Unnamed patch" } else { &patch.name }));
@@ -2867,6 +2870,8 @@ impl App {
                 Effect::Booster => ((176, 52, 111), 2),
                 Effect::Delay1 | Effect::Delay2 => ((31, 118, 86), 8),
                 Effect::Reverb => ((34, 119, 149), 10),
+                Effect::Mod => ((52, 116, 207), 3),
+                Effect::Fx => ((130, 80, 204), 7),
             };
             pedals.push(Pedal {
                 title: s(effect.label()), type_name: s(label), on, has_sw: true,
@@ -2887,10 +2892,17 @@ impl App {
         ui.set_go_other_on(s(also_on.join(" · ")));
         let effect = self.go_effect();
         let value = self.go_type_control().value(patch);
+        let algorithm = effect.filter(|effect| matches!(effect, Effect::Mod | Effect::Fx)).map(|_| value as u8);
+        let editor = Some((ui.get_go_selected(), mode, algorithm));
+        let rebuild = self.go_editor != editor;
+        if rebuild {
+            self.go_editor = editor;
+            self.configure_go_editor();
+        }
         ui.set_go_type_index(self.go_types().iter().position(|(code, _)| i16::from(*code) == value).map_or(-1, |i| i as i32));
         for index in 0..self.go_knobs.row_count() {
             if let Some(control) = self.go_knob_control(index) {
-                self.show_go_knob(index, control.value(patch), effect, initial);
+                self.show_go_knob(index, control.value(patch), control, initial || rebuild);
             }
         }
     }
@@ -2911,45 +2923,75 @@ impl App {
     }
 
     fn go_knob_control(&self, index: usize) -> Option<GoControl> {
+        let mode = self.go_mode?;
         if let Some(effect) = self.go_effect() {
-            effect.knobs().get(index)?;
-            return Some(GoControl::Fx(effect, EffectField::Knob(index as u8)));
+            let algorithm = effect.value(&self.go_patch, EffectField::Type) as u8;
+            let field = effect.parameter_field(mode, algorithm, u8::try_from(index).ok()?);
+            effect.parameter(field)?;
+            return Some(GoControl::Fx(effect, field));
         }
-        self.go_mode?.knobs().get(index).copied().map(GoControl::Amp)
+        mode.knobs().get(index).copied().map(GoControl::Amp)
     }
 
     fn configure_go_editor(&self) {
         self.ui().set_go_type_options(ModelRc::new(VecModel::from(
             self.go_types().iter().map(|(_, name)| s(name)).collect::<Vec<_>>(),
         )));
-        let ranges = match self.go_effect() {
-            Some(effect) => effect.knobs().iter().map(|knob| (knob.name, knob.min, knob.max)).collect(),
-            None => self.go_mode.iter().flat_map(|mode| mode.knobs()).map(|control| (control.label(), 0, 100)).collect::<Vec<_>>(),
+        let ranges = match (self.go_mode, self.go_effect()) {
+            (Some(mode), Some(effect)) => {
+                let algorithm = effect.value(&self.go_patch, EffectField::Type) as u8;
+                effect.parameters(mode, algorithm).iter().map(|parameter| (
+                    parameter.name, parameter.min, parameter.max, !parameter.labels.is_empty(),
+                )).collect()
+            }
+            (Some(mode), None) => mode.knobs().iter().map(|control| (control.label(), 0, 100, false)).collect::<Vec<_>>(),
+            _ => Vec::new(),
         };
-        self.go_knobs.set_vec(ranges.into_iter().enumerate().map(|(i, (name, min, max))| ParamRow {
-            name: s(name),
-            min: min.into(),
-            max: max.into(),
-            col: i as f32,
-            span: 1,
-            ..Default::default()
-        }).collect::<Vec<_>>());
+        const MAX_COLS: i32 = 6;
+        let cols = ranges.iter().map(|(_, _, _, is_enum)| if *is_enum { 2 } else { 1 }).sum::<i32>().clamp(1, MAX_COLS);
+        let (mut col, mut y) = (0, 0.0);
+        let rows = ranges.into_iter().map(|(name, min, max, is_enum)| {
+            let span = if is_enum { 2 } else { 1 };
+            if col + span > cols {
+                col = 0;
+                y += 92.0;
+            }
+            let row = ParamRow {
+                name: s(name), min: min.into(), max: max.into(), is_enum,
+                col: col as f32, span, py: y, ..Default::default()
+            };
+            col += span;
+            row
+        }).collect::<Vec<_>>();
+        self.ui().set_go_cols(cols as f32);
+        self.ui().set_go_params_h(y + 92.0);
+        self.go_knobs.set_vec(rows);
     }
 
-    fn show_go_knob(&self, index: usize, value: i16, effect: Option<Effect>, initial: bool) {
-        let mut row = self.go_knobs.row_data(index).expect("GO amp row");
+    fn show_go_knob(&self, index: usize, value: i16, control: GoControl, initial: bool) {
+        let mut row = self.go_knobs.row_data(index).expect("GO parameter row");
         if row.value == i32::from(value) && !initial { return; }
         row.value = value.into();
-        row.display = s(match (effect, index) {
-            (Some(Effect::Delay1 | Effect::Delay2), 0) => format!("{value} ms"),
-            (Some(Effect::Reverb), 0) => format!("{:.1} s", f32::from(value) / 10.0),
-            _ => value.to_string(),
+        row.display = s(match control {
+            GoControl::Fx(Effect::Delay1 | Effect::Delay2, EffectField::Knob(0)) => format!("{value} ms"),
+            GoControl::Fx(Effect::Reverb, EffectField::Knob(0)) => format!("{:.1} s", f32::from(value) / 10.0),
+            GoControl::Fx(effect, field) => effect.parameter(field).map_or_else(
+                || value.to_string(),
+                |spec| match (spec.label(value), spec.prm) {
+                    (Some(label), _) => label.to_string(),
+                    (_, "half-ms") => format!("{:.1} ms", f32::from(value) / 2.0),
+                    (_, "step") if value == -1 => "Off".into(),
+                    (_, "" | "step") => value.to_string(),
+                    (_, unit) => format!("{value} {unit}"),
+                },
+            ),
+            GoControl::Amp(_) => value.to_string(),
         });
         if initial {
             row.saved = row.value;
             row.init = row.value;
         }
-        if effect.is_none() {
+        if matches!(control, GoControl::Amp(_)) {
             row.max = row.value.max(row.init).max(100);
         }
         self.go_knobs.set_row_data(index, row);
@@ -2965,6 +3007,20 @@ impl App {
         if let Some(&(value, _)) = self.go_types().get(index) {
             self.send_go_edit(self.go_type_control(), i16::from(value));
         }
+    }
+
+    fn open_go_options(&mut self, index: usize) {
+        let Some(revision) = self.go_revision.filter(|_| self.hw) else { return };
+        let Some(control @ GoControl::Fx(effect, field)) = self.go_knob_control(index) else { return };
+        let Some(ParamDef { name, labels, .. }) = effect.parameter(field) else { return };
+        if labels.is_empty() { return; }
+        let ui = self.ui();
+        self.popup = Some(Popup::GoParam { revision, control });
+        ui.set_popup_title(s(format!("{} · {name}", effect.label())));
+        ui.set_popup_options(ModelRc::new(VecModel::from(labels.iter().map(|(value, label)| Opt {
+            value: i32::from(*value), label: s(label),
+        }).collect::<Vec<_>>())));
+        ui.invoke_open_popup();
     }
 
     fn toggle_go_effect(&mut self, index: i32) {
@@ -3021,10 +3077,7 @@ impl App {
             }
             Event::GoPatch { revision, patch, mode } => {
                 self.go_revision = Some(revision);
-                if self.go_mode != mode {
-                    self.go_mode = mode;
-                    self.configure_go_editor();
-                }
+                self.go_mode = mode;
                 self.go_patch = patch;
                 self.show_go_patch(true);
                 self.ui().set_go_loading(false);
@@ -3035,7 +3088,9 @@ impl App {
                     let actual = control.value(&patch);
                     self.go_patch = patch;
                     self.show_go_patch(false);
-                    if actual != requested {
+                    if self.go_mode.is_some_and(|mode| !control.matches_patch(&self.go_patch, mode)) {
+                        self.toast("The GO effect type changed before that edit", true);
+                    } else if actual != requested {
                         self.toast(format!("KATANA:GO reports {} at {actual}", control.label()), true);
                     }
                 }
@@ -3522,11 +3577,11 @@ fn bind(ui: &MainWindow) {
         }
     }));
     ui.on_go_knob_changed(|index, value| with_app(|a| a.edit_go_knob(index as usize, value)));
+    ui.on_go_enum_request(|index| with_app(|a| a.open_go_options(index as usize)));
     ui.on_go_type_changed(|index| with_app(|a| a.edit_go_type(index as usize)));
     ui.on_go_block_picked(|index| with_app(|a| {
         if index < 0 || index as usize >= a.go_pedals.row_count() { return; }
         a.ui().set_go_selected(index);
-        a.configure_go_editor();
         a.show_go_patch(true);
     }));
     ui.on_go_effect_toggled(|index| with_app(|a| a.toggle_go_effect(index)));
@@ -3689,6 +3744,11 @@ fn bind(ui: &MainWindow) {
                 a.set_param(r, v as i16);
                 a.refresh_editor();
                 a.after_edit();
+            }
+            Some(Popup::GoParam { revision, control }) => {
+                if a.go_revision == Some(revision) {
+                    a.send_go_edit(control, v as i16);
+                }
             }
             Some(Popup::Type) => {
                 if let Some(n) = a.insp {

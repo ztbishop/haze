@@ -2,16 +2,21 @@
 use katana_core::map::{ParamDef, ParamKind};
 use katana_core::sysex::lin;
 
-use super::{CurrentPatch, Mode, SWITCHES};
+use super::{modulation, CurrentPatch, Mode, SWITCHES};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Effect { Booster, Delay1, Delay2, Reverb }
+pub enum Effect { Booster, Delay1, Delay2, Reverb, Mod, Fx }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EffectField { On, Type, Knob(u8) }
+pub enum EffectField {
+    On,
+    Type,
+    Knob(u8),
+    Detail { mode: Mode, algorithm: u8, index: u8 },
+}
 
 impl Effect {
-    pub const ALL: [Self; 4] = [Self::Booster, Self::Delay1, Self::Delay2, Self::Reverb];
+    pub const ALL: [Self; 6] = [Self::Booster, Self::Delay1, Self::Delay2, Self::Reverb, Self::Mod, Self::Fx];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -19,6 +24,8 @@ impl Effect {
             Self::Delay1 => "Delay 1",
             Self::Delay2 => "Delay 2",
             Self::Reverb => "Reverb",
+            Self::Mod => "MOD",
+            Self::Fx => "FX",
         }
     }
 
@@ -28,12 +35,32 @@ impl Effect {
             Self::Delay1 => lin(0x2001_2000),
             Self::Delay2 => lin(0x2001_3000),
             Self::Reverb => lin(0x2001_4000),
+            Self::Mod => lin(0x2000_6000),
+            Self::Fx => lin(0x2000_7000),
+        }
+    }
+
+    pub(super) fn detail_address(self) -> u32 {
+        match self {
+            Self::Mod => lin(0x2001_0000),
+            Self::Fx => lin(0x2001_1000),
+            _ => self.address(),
+        }
+    }
+
+    pub(super) fn modulation_index(self) -> Option<usize> {
+        match self {
+            Self::Mod => Some(0),
+            Self::Fx => Some(1),
+            _ => None,
         }
     }
 
     fn switch_offset(self) -> usize {
         match self {
             Self::Booster => 0,
+            Self::Mod => 1,
+            Self::Fx => 2,
             Self::Delay1 => 3,
             Self::Delay2 => 4,
             Self::Reverb => 5,
@@ -46,6 +73,7 @@ impl Effect {
             Self::Booster => BOOSTERS,
             Self::Delay1 | Self::Delay2 => DELAYS,
             Self::Reverb => REVERBS,
+            Self::Mod | Self::Fx => modulation::types(mode),
         }
     }
 
@@ -54,14 +82,43 @@ impl Effect {
             Self::Booster => BOOSTER_KNOBS,
             Self::Delay1 | Self::Delay2 => DELAY_KNOBS,
             Self::Reverb => REVERB_KNOBS,
+            Self::Mod | Self::Fx => &[],
+        }
+    }
+
+    pub fn parameters(self, mode: Mode, algorithm: u8) -> &'static [ParamDef] {
+        match self {
+            Self::Mod | Self::Fx => modulation::parameters(mode, algorithm),
+            _ => self.knobs(),
+        }
+    }
+
+    pub fn parameter_field(self, mode: Mode, algorithm: u8, index: u8) -> EffectField {
+        match self {
+            Self::Mod | Self::Fx => EffectField::Detail { mode, algorithm, index },
+            _ => EffectField::Knob(index),
+        }
+    }
+
+    pub fn parameter(self, field: EffectField) -> Option<&'static ParamDef> {
+        match field {
+            EffectField::Knob(index) => self.knobs().get(index as usize),
+            EffectField::Detail { mode, algorithm, index } => {
+                self.modulation_index()?;
+                self.parameters(mode, algorithm).get(index as usize)
+            }
+            _ => None,
         }
     }
 
     pub fn value(self, patch: &CurrentPatch, field: EffectField) -> i16 {
-        self.read_field(patch, field).map_or(0, |(data, spec)| match spec {
-            Some(spec) => spec.decode(data),
-            None => i16::from(data[0]),
-        })
+        match field {
+            EffectField::On => i16::from(patch.switches[self.switch_offset()]),
+            EffectField::Type => i16::from(self.modulation_index().map_or_else(
+                || self.block(patch)[0], |index| patch.modulation[index].algorithm,
+            )),
+            _ => self.parameter(field).map_or(0, |spec| spec.decode(&self.block(patch)[spec.off as usize..])),
+        }
     }
 
     pub(super) fn encode(self, field: EffectField, mode: Mode, value: i16) -> Option<(u32, Vec<u8>)> {
@@ -70,35 +127,36 @@ impl Effect {
                 Some((SWITCHES + self.switch_offset() as u32, vec![value as u8])),
             EffectField::Type if self.types(mode).iter().any(|(code, _)| i16::from(*code) == value) =>
                 Some((self.address(), vec![value as u8])),
-            EffectField::Knob(i) => {
-                let knob = self.knobs().get(i as usize)?;
-                (knob.min..=knob.max).contains(&value)
-                    .then(|| (self.address() + u32::from(knob.off), knob.encode(value)))
+            EffectField::Knob(_) | EffectField::Detail { .. } => {
+                if matches!(field, EffectField::Detail { mode: target, .. } if mode != target) {
+                    return None;
+                }
+                let spec = self.parameter(field)?;
+                ((spec.min..=spec.max).contains(&value) && (spec.labels.is_empty() || spec.label(value).is_some()))
+                    .then(|| (self.detail_address() + u32::from(spec.off), spec.encode(value)))
             }
             _ => None,
         }
     }
 
-    fn read_field(self, patch: &CurrentPatch, field: EffectField) -> Option<(&[u8], Option<&'static ParamDef>)> {
-        let block: &[u8] = match self {
+    fn block(self, patch: &CurrentPatch) -> &[u8] {
+        match self {
             Self::Booster => &patch.booster,
             Self::Delay1 => &patch.delay1,
             Self::Delay2 => &patch.delay2,
             Self::Reverb => &patch.reverb,
-        };
-        match field {
-            EffectField::On => Some((&patch.switches[self.switch_offset()..], None)),
-            EffectField::Type => Some((block, None)),
-            EffectField::Knob(i) => {
-                let spec = self.knobs().get(i as usize)?;
-                Some((&block[spec.off as usize..], Some(spec)))
-            }
+            Self::Mod => &patch.modulation[0].detail,
+            Self::Fx => &patch.modulation[1].detail,
         }
     }
 
-    pub(super) fn set_value(self, patch: &mut CurrentPatch, address: u32, bytes: &[u8]) {
-        if address < self.address() {
+    pub(super) fn set_value(self, patch: &mut CurrentPatch, field: EffectField, address: u32, bytes: &[u8]) {
+        if field == EffectField::On {
             patch.switches[self.switch_offset()] = bytes[0];
+            return;
+        }
+        if let Some(index) = self.modulation_index().filter(|_| field == EffectField::Type) {
+            patch.modulation[index].algorithm = bytes[0];
             return;
         }
         let block: &mut [u8] = match self {
@@ -106,8 +164,11 @@ impl Effect {
             Self::Delay1 => &mut patch.delay1,
             Self::Delay2 => &mut patch.delay2,
             Self::Reverb => &mut patch.reverb,
+            Self::Mod => &mut patch.modulation[0].detail,
+            Self::Fx => &mut patch.modulation[1].detail,
         };
-        let off = (address - self.address()) as usize;
+        let base = if field == EffectField::Type { self.address() } else { self.detail_address() };
+        let off = (address - base) as usize;
         block[off..off + bytes.len()].copy_from_slice(bytes);
     }
 }
@@ -131,10 +192,10 @@ const DELAYS: &[(u8, &str)] = &[
 ];
 const REVERBS: &[(u8, &str)] = &[(0, "Plate"), (1, "Room"), (2, "Hall"), (3, "Spring"), (4, "Modulate")];
 
-const fn param(name: &'static str, off: u16, kind: ParamKind, min: i16, max: i16, ofs: i16) -> ParamDef {
+pub(super) const fn param(name: &'static str, off: u16, kind: ParamKind, min: i16, max: i16, ofs: i16) -> ParamDef {
     ParamDef { name, off, kind, min, max, ofs, idx: off, init: min, prm: "", labels: &[] }
 }
-const fn knob(name: &'static str, off: u16, max: i16) -> ParamDef {
+pub(super) const fn knob(name: &'static str, off: u16, max: i16) -> ParamDef {
     param(name, off, ParamKind::I7, 0, max, 0)
 }
 const BOOSTER_KNOBS: &[ParamDef] = &[

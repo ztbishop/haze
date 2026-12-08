@@ -76,7 +76,7 @@ impl Device {
             .name("katana-midi".into())
             .spawn(move || Actor {
                 rx, tx: tx2, emit: Box::new(emit), conn: None, pending: VecDeque::new(),
-                quiet: Quiet::default(), go_revision: 0, go_ready: false,
+                quiet: Quiet::default(), go_revision: 0, go_patch: None,
                 go_slot: None, go_mode: None,
             }.run())
             .expect("spawn midi thread");
@@ -134,7 +134,7 @@ struct Actor {
     pending: VecDeque<Cmd>,
     quiet: Quiet,
     go_revision: u64,
-    go_ready: bool,
+    go_patch: Option<go::CurrentPatch>,
     go_slot: Option<u8>,
     go_mode: Option<go::Mode>,
 }
@@ -316,7 +316,7 @@ impl Actor {
             };
             let _ = conn.out.send(&message);
         }
-        self.go_ready = false;
+        self.go_patch = None;
         self.go_slot = None;
         self.go_mode = None;
     }
@@ -435,7 +435,7 @@ impl Actor {
 
     fn invalidate_go_patch(&mut self) {
         self.go_revision += 1;
-        if std::mem::replace(&mut self.go_ready, false) {
+        if self.go_patch.take().is_some() {
             (self.emit)(Event::GoLoading);
         }
     }
@@ -455,7 +455,7 @@ impl Actor {
         let patch = self.read_go_patch()?;
         if revision == self.go_revision {
             self.go_mode = self.go_mode.or_else(|| go::Mode::from_amp_type(patch.value(go::AmpControl::Type)));
-            self.go_ready = true;
+            self.go_patch = Some(patch.clone());
             (self.emit)(Event::GoPatch { revision, patch, mode: self.go_mode });
         }
         Ok(())
@@ -473,16 +473,21 @@ impl Actor {
                 }
                 Some(Msg::Midi(m)) => {
                     self.on_unsolicited(&m);
-                    if !self.go_ready { return Ok(()); }
+                    if self.go_patch.is_none() { return Ok(()); }
                 }
                 Some(Msg::Cmd(other)) => { self.pending.push_front(other); break; }
                 None => break,
             }
         }
-        if !self.go_ready || revision != self.go_revision {
+        if revision != self.go_revision {
             return Ok(());
         }
-        let Some(write) = self.go_mode.and_then(|mode| go::set_control(self.dev(), mode, control, value)) else {
+        let (Some(patch), Some(mode)) = (&self.go_patch, self.go_mode) else { return Ok(()) };
+        if !control.matches_patch(patch, mode) {
+            (self.emit)(Event::GoEdited { revision, request, control, requested: value, patch: patch.clone() });
+            return Ok(());
+        }
+        let Some(write) = go::set_control(self.dev(), mode, control, value) else {
             return Err(format!("Invalid GO value for {}", control.label()));
         };
         self.raw_send(&write)?;
@@ -497,6 +502,7 @@ impl Actor {
             }
         };
         if revision == self.go_revision {
+            self.go_patch = Some(patch.clone());
             (self.emit)(Event::GoEdited { revision, request, control, requested: value, patch });
         }
         Ok(())
