@@ -2874,14 +2874,16 @@ impl App {
                 Effect::Fx => ((130, 80, 204), 7),
             };
             pedals.push(Pedal {
-                title: s(effect.label()), type_name: s(label), on, has_sw: true,
+                title: s(effect.label_in(mode)), type_name: s(label), on, has_sw: true,
                 led: i32::from(on), hue: slint::Color::from_rgb_u8(rgb.0, rgb.1, rgb.2),
                 ink, kind, ..Default::default()
             });
         }
         if self.go_pedals.row_count() == pedals.len() {
             for (i, pedal) in pedals.into_iter().enumerate() {
-                if self.go_pedals.row_data(i).is_some_and(|old| old.on != pedal.on || old.type_name != pedal.type_name) {
+                if self.go_pedals.row_data(i).is_some_and(|old| {
+                    old.on != pedal.on || old.type_name != pedal.type_name || old.title != pedal.title
+                }) {
                     self.go_pedals.set_row_data(i, pedal);
                 }
             }
@@ -3004,7 +3006,10 @@ impl App {
         let types = self.go_types().iter().map(|(value, label)| Opt {
             value: i32::from(*value), label: s(label),
         }).collect();
-        let title = self.go_effect().map_or_else(|| "Amp type".into(), |effect| format!("{} type", effect.label()));
+        let title = match (self.go_effect(), self.go_mode) {
+            (Some(effect), Some(mode)) => format!("{} type", effect.label_in(mode)),
+            _ => "Amp type".into(),
+        };
         self.open_go_picker(control, title, types);
     }
 

@@ -161,7 +161,7 @@ impl Mode {
     pub fn amp_types(self) -> &'static [(u8, &'static str)] {
         match self {
             Self::Guitar => &[(0, "Acoustic"), (1, "Clean"), (2, "Crunch"), (3, "Lead"), (4, "Brown")],
-            Self::Bass => &[(5, "Bass Modern"), (6, "Bass Flat"), (7, "Bass Vintage")],
+            Self::Bass => &[(5, "Bass Vintage"), (6, "Bass Flat"), (7, "Bass Modern")],
         }
     }
 
@@ -538,6 +538,30 @@ mod tests {
         let packet = parse_dt1(0x10, &message).unwrap();
         assert_eq!(sysex::addr_bytes(packet.addr), [0x20, 0, 0x70, 0]);
         assert_eq!(packet.data, [0x21]); // Bass Synth
+    }
+
+    #[test]
+    fn bass_amp_and_drive_use_the_device_type_codes() {
+        let mode = Mode::Bass;
+        assert_eq!(mode.amp_types(), &[(5, "Bass Vintage"), (6, "Bass Flat"), (7, "Bass Modern")]);
+
+        let amp = Control::Amp(AmpControl::Type);
+        let drive = Control::Fx(Effect::Booster, EffectField::Type);
+        let mut patch = CurrentPatch::default();
+        let drive_types = Effect::Booster.types(mode);
+        assert_eq!(drive_types[5], (28, "Booster")); // MODERN BASIC
+        assert!(drive_types.iter().map(|(code, _)| *code).eq(23..=35));
+
+        for (control, code, address) in [(amp, 7, [0x20, 0, 0x20, 0x0c]), (drive, 28, [0x20, 0, 0x40, 0])] {
+            let msg = set_control(0x10, mode, control, code).unwrap();
+            let packet = parse_dt1(0x10, &msg).unwrap();
+            assert_eq!(sysex::addr_bytes(packet.addr), address);
+            assert_eq!(packet.data, [code as u8]);
+            assert!(patch.apply(mode, control, code));
+            assert_eq!(control.value(&patch), code);
+            assert!(set_control(0x10, Mode::Guitar, control, code).is_none());
+        }
+        assert!(set_control(0x10, mode, drive, 5).is_none());
     }
 }
 

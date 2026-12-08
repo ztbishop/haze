@@ -29,6 +29,13 @@ impl Effect {
         }
     }
 
+    pub fn label_in(self, mode: Mode) -> &'static str {
+        match (self, mode) {
+            (Self::Booster, Mode::Bass) => "Drive",
+            _ => self.label(),
+        }
+    }
+
     pub(super) fn address(self) -> u32 {
         match self {
             Self::Booster => lin(0x2000_4000),
@@ -69,7 +76,7 @@ impl Effect {
 
     pub fn types(self, mode: Mode) -> &'static [(u8, &'static str)] {
         match self {
-            Self::Booster if mode == Mode::Bass => BASS_BOOSTERS,
+            Self::Booster if mode == Mode::Bass => BASS_DRIVES,
             Self::Booster => BOOSTERS,
             Self::Delay1 | Self::Delay2 => DELAYS,
             Self::Reverb => REVERBS,
@@ -181,10 +188,11 @@ const BOOSTERS: &[(u8, &str)] = &[
     (16, "Metal DS"), (17, "60s Fuzz"), (18, "Muff Fuzz"), (19, "Oct Fuzz"),
     (20, "HM-2"), (21, "Metal Core"), (22, "Centa OD"),
 ];
-const BASS_BOOSTERS: &[(u8, &str)] = &[
-    (0, "Blues OD"), (1, "Natural"), (2, "GUV DS"), (3, "Metal Zone"), (4, "Muff Fuzz"),
-    (5, "Booster"), (6, "Bass OD"), (8, "Bass DS"), (9, "Bass MT"), (10, "Bass Fuzz"),
-    (11, "Bass Driver"), (12, "HiBand Driver"), (13, "Bass DI"),
+// Bass Drive picks up after the guitar Booster codes in the shared type byte.
+const BASS_DRIVES: &[(u8, &str)] = &[
+    (23, "Blues OD"), (24, "Natural"), (25, "GUV DS"), (26, "Metal Zone"), (27, "Muff Fuzz"),
+    (28, "Booster"), (29, "Bass OD"), (30, "Bass DS"), (31, "Bass MT"), (32, "Bass Fuzz"),
+    (33, "Bass Driver"), (34, "HiBand Driver"), (35, "Bass DI"),
 ];
 const DELAYS: &[(u8, &str)] = &[
     (0, "Digital"), (1, "Pan"), (2, "Stereo"), (3, "Analog"),

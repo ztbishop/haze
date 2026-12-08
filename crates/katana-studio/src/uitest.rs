@@ -419,6 +419,7 @@ fn ui_flows() {
     assert_eq!(ui.get_go_pedals().row_data(fx_index as usize).unwrap().type_name, "Harmonist");
     ui.invoke_go_block_picked(0);
     let mut bass_patch = go_patch(21, 56, 7);
+    assert!(bass_patch.apply(Mode::Bass, Control::Fx(Effect::Booster, EffectField::Type), 28));
     assert!(bass_patch.apply(Mode::Bass, Control::Fx(Effect::Mod, EffectField::Type), 32));
     assert!(bass_patch.apply(Mode::Bass, Control::Fx(Effect::Fx, EffectField::Type), 14));
     let eq_band = Effect::Fx.parameter_field(Mode::Bass, 14, 3);
@@ -427,7 +428,15 @@ fn ui_flows() {
     ui.invoke_go_type_request();
     assert_eq!(ui.get_popup_options().row_count(), 3);
     assert_eq!(ui.get_popup_options().row_data(0).unwrap().value, 5);
+    assert_eq!(ui.get_popup_options().row_data(0).unwrap().label, "Bass Vintage");
+    assert_eq!(ui.get_go_pedals().row_data(0).unwrap().type_name, "Bass Modern");
     assert_eq!(ui.get_go_knobs().row_data(3).unwrap().name, "Low Mid");
+    let drive = ui.get_go_pedals().row_data(1).unwrap();
+    assert_eq!(drive.title, "Drive");
+    assert_eq!(drive.type_name, "Booster");
+    ui.invoke_go_block_picked(1);
+    ui.invoke_go_type_request();
+    assert_eq!(ui.get_popup_options().row_data(5).unwrap().value, 28);
     assert_eq!(ui.get_go_pedals().row_data(mod_index as usize).unwrap().type_name, "Bass T. Wah");
     assert_eq!(ui.get_go_pedals().row_data(fx_index as usize).unwrap().type_name, "Graphic EQ");
     ui.invoke_go_block_picked(mod_index);
